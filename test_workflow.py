@@ -109,7 +109,7 @@ class WorkflowTest(unittest.TestCase):
         def read_bundle(_context, _image, payload, argv, _timeout):
             with tarfile.open(fileobj=io.BytesIO(payload)) as bundle:
                 source = bundle.extractfile("calculator.py").read()
-                self.assertEqual(bundle.extractfile(".factorymaxxed-probe").read(), b"trusted probe")
+                self.assertEqual(bundle.extractfile(".factorymaxxed-probe.py").read(), b"trusted probe")
             return BUG_PRESENT if b"x - y" in source else 0
 
         receipt = verify(self.plan, self.repo, b"trusted probe", "fake-context", run=read_bundle)
@@ -176,8 +176,31 @@ class WorkflowTest(unittest.TestCase):
 
         verify(self.plan, self.repo, b"trusted probe", "fake-context", run=record)
         verify({**self.plan, "probe_runner": ["sh"]}, self.repo, b"trusted probe", "fake-context", run=record)
-        self.assertEqual(commands[0], ["python3", ".factorymaxxed-probe"])
+        self.assertEqual(commands[0], ["python3", ".factorymaxxed-probe.py"])
         self.assertEqual(commands[3], ["sh", ".factorymaxxed-probe"])
+
+    def test_probe_file_name_matches_runner(self):
+        def run_in_bundle(_context, _image, payload, argv, _timeout):
+            # Like python3 or sh: a missing script path is a setup error.
+            with tarfile.open(fileobj=io.BytesIO(payload)) as bundle:
+                names = bundle.getnames()
+                if argv[-1] not in names:
+                    return 2
+                source = bundle.extractfile("calculator.py").read()
+            if argv[-1].startswith(".factorymaxxed-probe"):
+                return BUG_PRESENT if b"x - y" in source else 0
+            return 0
+
+        # An existing plan whose regression command calls the Python probe path.
+        existing = {**self.plan, "regressions": ["python3", ".factorymaxxed-probe.py"]}
+        receipt = verify(existing, self.repo, b"trusted probe", "fake-context", run=run_in_bundle)
+        self.assertEqual(receipt["checks"],
+                         {"base_reproduces": BUG_PRESENT, "head_fixes": 0, "head_regressions": 0})
+
+        shell = {**self.plan, "probe_runner": ["sh"], "regressions": ["sh", ".factorymaxxed-probe"]}
+        receipt = verify(shell, self.repo, b"trusted probe", "fake-context", run=run_in_bundle)
+        self.assertEqual(receipt["checks"],
+                         {"base_reproduces": BUG_PRESENT, "head_fixes": 0, "head_regressions": 0})
 
     def test_invalid_probe_runner_blocks_plan(self):
         for value in ([], "sh", [""], ["sh", "a\0b"], [1]):
