@@ -30,6 +30,8 @@ python3 tracker.py report
 
 The report includes stage totals, shared overhead, elapsed time, CI observations, and working, open, merged, or abandoned outcomes. The API-equivalent estimate applies dated Standard rates per request. Actual charges and human minutes can be recorded when independently measured. Unavailable traces and unknown model rates stay visible. Review exports before sharing.
 
+Use `mark --variant NAME` to compare approaches in the same ledger. The report groups them under `variants`. See the [Graphify trial](docs/graphify-trial.md) for a paired code-navigation experiment.
+
 ## Evaluate a workflow
 
 The release gate checks documented evidence about scope, duplication, before-and-after results, the tested revision, isolation, and disclosure. It trusts the caller's evidence. Keep the gate separate from authorization to publish.

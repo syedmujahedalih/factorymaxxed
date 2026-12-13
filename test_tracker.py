@@ -109,6 +109,30 @@ class TrackerTests(unittest.TestCase):
         self.assertEqual(str(short), "0.0292")
         self.assertEqual(str(long), "0.058354")
 
+    def test_variant_summary_separates_trial_arms_and_historical_turns(self):
+        records = []
+        cumulative_input = 0
+        for turn, count in enumerate((10, 20, 30), start=1):
+            name = str(turn)
+            cumulative_input += count
+            step = usage(count, 0, 4)
+            records.extend([
+                *turn_start(name), token_count(usage(cumulative_input, 0, turn * 4), step),
+                event("task_complete", turn_id=name),
+            ])
+        self.write_trace(records)
+        self.mark("1", "owner/repo#52", "scout")
+        for turn, variant in (("2", "baseline"), ("3", "graphify")):
+            tracker.append_event(self.ledger, {
+                "kind": "mark", "thread": THREAD, "turn": turn,
+                "case": "owner/repo#52", "stage": "scout", "variant": variant,
+            })
+        report = self.read_report()
+        self.assertEqual(report["scope"]["tokens"]["total_tokens"], 72)
+        self.assertEqual({
+            variant: result["tokens"]["total_tokens"] for variant, result in report["variants"].items()
+        }, {"unlabeled": 14, "baseline": 24, "graphify": 34})
+
 
 if __name__ == "__main__":
     unittest.main()

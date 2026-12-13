@@ -21,6 +21,7 @@ TOKEN_FIELDS = (
 )
 UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 CASE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.#/-]{0,119}")
+VARIANT = re.compile(r"[a-z][a-z0-9-]{0,31}")
 PR = re.compile(r"https://github\.com/([\w.-]+/[\w.-]+)/pull/[1-9]\d*")
 
 
@@ -176,7 +177,7 @@ def aggregate(rows):
 
 def report(ledger, codex_home, rate_card):
     labels, cases = read_ledger(ledger)
-    sessions, groups, rows = {}, defaultdict(list), []
+    sessions, groups, variants, rows = {}, defaultdict(list), defaultdict(list), []
     incomplete_sources = set()
     for (thread, turn), label in labels.items():
         if thread not in sessions:
@@ -206,6 +207,7 @@ def report(ledger, codex_home, rate_card):
             measurement = "complete"
         row = {
             "case": label["case"], "stage": label["stage"], "measurement": measurement,
+            "variant": label.get("variant"),
             "started": entry["started"] if entry else None, "ended": entry["ended"] if entry else None,
             "turn_status": entry["status"] if entry else None,
             "wall_seconds": entry["wall_seconds"] if entry else None,
@@ -214,6 +216,7 @@ def report(ledger, codex_home, rate_card):
         }
         rows.append(row)
         groups[label["case"]].append(row)
+        variants[row["variant"] or "unlabeled"].append(row)
     results = {key: {**cases.get(key, {}), **aggregate(groups[key])} for key in sorted(cases.keys() | groups.keys())}
     for result in results.values():
         result.pop("case", None)
@@ -234,7 +237,8 @@ def report(ledger, codex_home, rate_card):
             f"{Decimal(all_recorded_priced) / len(merged):.6f}" if merged and all_recorded_priced is not None else None
         ),
         "unavailable_or_invalid_traces": len(incomplete_sources),
-        "cases": results, "turns": rows,
+        "cases": results, "variants": {key: aggregate(group) for key, group in sorted(variants.items())},
+        "turns": rows,
     }
 
 
@@ -248,6 +252,7 @@ def main():
     mark.add_argument("stage", choices=STAGES)
     mark.add_argument("--thread", default=os.environ.get("CODEX_THREAD_ID"))
     mark.add_argument("--turn")
+    mark.add_argument("--variant", help="Experiment variant, for example baseline or graphify")
     outcome = commands.add_parser("outcome", help="Record an observed case or PR outcome")
     outcome.add_argument("case")
     outcome.add_argument("status", choices=STATUSES)
@@ -266,6 +271,10 @@ def main():
         if not CASE.fullmatch(args.case):
             raise ValueError("Use a case ID, e.g. owner/repo#123 or overhead")
         if args.command == "mark":
+            if args.variant is not None and (
+                args.variant == "unlabeled" or not VARIANT.fullmatch(args.variant)
+            ):
+                raise ValueError("Use a lowercase variant name (letters, numbers, hyphens)")
             if args.thread is None:
                 raise ValueError("This host did not expose a thread ID; pass --thread")
             turns = read_turns(session_path(args.thread, args.codex_home))
@@ -275,7 +284,7 @@ def main():
                 raise ValueError("No unique active turn; pass --turn to label a historical turn")
             append_event(args.ledger, {
                 "kind": "mark", "thread": args.thread, "turn": turn["turn_id"],
-                "case": args.case, "stage": args.stage,
+                "case": args.case, "stage": args.stage, "variant": args.variant,
             })
         else:
             _, cases = read_ledger(args.ledger)
