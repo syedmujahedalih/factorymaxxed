@@ -1,8 +1,8 @@
-# Software Factory Harness
+# Factorymaxxed
 
-A local harness for measuring and evaluating a coding agent's path from issue to accepted pull request. It tracks where time and tokens go, checks whether a proposed PR is ready to publish, and evaluates decisions against synthetic scenarios.
+Open-source software factory.
 
-The harness works offline. Your coding agent or scheduler runs the workflow and calls these commands. The harness reads local Codex telemetry and never needs GitHub credentials.
+Factorymaxxed prepares patches with a coding agent, independently verifies them, and follows upstream pull requests through review. Coding agents exchange a public task brief and Git patch. Only the trusted publisher uses GitHub credentials.
 
 ## Quick start
 
@@ -14,7 +14,7 @@ python3 evaluate.py eval
 python3 evaluate.py check examples/ready.json
 ```
 
-The fixtures test accounting and release decisions offline. Evaluate agent behavior separately and record the outcomes of real PRs. Use verified evidence when checking a proposed release.
+The offline fixtures test accounting, release decisions, and retries. Follow the [daily workflow](docs/daily-workflow.md) to exchange a patch with any coding agent, verify it in Docker, and publish it from a trusted host.
 
 ## Track a contribution
 

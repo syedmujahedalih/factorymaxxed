@@ -1,0 +1,20 @@
+{
+  "upstream": "example-owner/example-repo",
+  "fork": "example-contributor/example-repo",
+  "account": "example-contributor",
+  "issue": 123,
+  "base": "main",
+  "base_sha": "1111111111111111111111111111111111111111",
+  "head_sha": "2222222222222222222222222222222222222222",
+  "image": "sha256:3333333333333333333333333333333333333333333333333333333333333333",
+  "timeout": 60,
+  "regressions": ["python3", "-m", "unittest"],
+  "title": "Fix arithmetic for negative operands",
+  "summary": "Use the same arithmetic for negative and positive operands.",
+  "verification_summary": "Checked mixed-sign arithmetic and ran the regression suite.",
+  "approvals": {
+    "policy_reviewed": false,
+    "no_duplicate": false,
+    "outgoing_content_reviewed": false
+  }
+}

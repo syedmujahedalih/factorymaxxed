@@ -133,6 +133,29 @@ class TrackerTests(unittest.TestCase):
             variant: result["tokens"]["total_tokens"] for variant, result in report["variants"].items()
         }, {"unlabeled": 14, "baseline": 24, "graphify": 34})
 
+    def test_external_usage_groups_by_adapter_and_replaces_the_same_run(self):
+        request_file = self.home / "requests.jsonl"
+        for input_tokens in (210, 200):
+            request_file.write_text(json.dumps({
+                "model": "unknown-model", "usage": usage(input_tokens, 10, 20),
+            }) + "\n")
+            tracker.append_event(self.ledger, {
+                "kind": "usage", "adapter": "claude-code", "run": THREAD,
+                "case": "owner/repo#52", "stage": "implement", "variant": "external",
+                "partial": False, "requests": tracker.external_requests(request_file),
+            })
+        report = self.read_report()
+        self.assertEqual(report["adapters"]["claude-code"]["tokens"]["total_tokens"], 220)
+        self.assertEqual(report["cases"]["owner/repo#52"]["unpriced_tokens"], 220)
+        self.assertIsNone(report["scope"]["api_equivalent_usd"])
+
+    def test_usage_import_rejects_transcript_fields(self):
+        request_file = self.home / "requests.jsonl"
+        raw = {"model": "example", "usage": {**usage(10, 0, 1), "prompt": "private text"}}
+        request_file.write_text(json.dumps(raw) + "\n")
+        with self.assertRaisesRegex(ValueError, "token counters"):
+            tracker.external_requests(request_file)
+
 
 if __name__ == "__main__":
     unittest.main()

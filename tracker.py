@@ -22,6 +22,7 @@ TOKEN_FIELDS = (
 UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 CASE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.#/-]{0,119}")
 VARIANT = re.compile(r"[a-z][a-z0-9-]{0,31}")
+MODEL = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}")
 PR = re.compile(r"https://github\.com/([\w.-]+/[\w.-]+)/pull/[1-9]\d*")
 
 
@@ -122,6 +123,19 @@ def estimate(model, usage, rate_card):
     return sum(price * count for price, count in zip(prices, (i - c - w, c, w, o))) / 1_000_000
 
 
+def external_requests(path):
+    requests = []
+    for record in json_lines(path):
+        if set(record) != {"model", "usage"} or not MODEL.fullmatch(record["model"]):
+            raise ValueError("Expected a model ID and normalized usage for each request")
+        if set(record["usage"]) - set(TOKEN_FIELDS):
+            raise ValueError("Usage files can contain only token counters")
+        requests.append([record["model"], snapshot(record["usage"])])
+    if not requests:
+        raise ValueError("No measured requests to import")
+    return requests
+
+
 def append_event(ledger, event):
     ledger.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     fd = os.open(ledger, os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o600)
@@ -142,6 +156,8 @@ def read_ledger(ledger):
             event = json.loads(line)
             if event["kind"] == "mark":
                 labels[event["thread"], event["turn"]] = event
+            elif event["kind"] == "usage":
+                labels["external", event["adapter"], event["run"]] = event
             else:
                 prior = cases.setdefault(event["case"], {})
                 prior.update({k: v for k, v in event.items() if v is not None and k != "kind"})
@@ -178,15 +194,23 @@ def aggregate(rows):
 def report(ledger, codex_home, rate_card):
     labels, cases = read_ledger(ledger)
     sessions, groups, variants, rows = {}, defaultdict(list), defaultdict(list), []
+    adapters = defaultdict(list)
     incomplete_sources = set()
-    for (thread, turn), label in labels.items():
-        if thread not in sessions:
-            try:
-                sessions[thread] = read_turns(session_path(thread, codex_home))
-            except (OSError, ValueError, KeyError):
-                sessions[thread] = {}
-                incomplete_sources.add(thread)
-        entry = sessions[thread].get(turn)
+    for key, label in labels.items():
+        if label["kind"] == "usage":
+            adapter = label["adapter"]
+            entry = {"requests": label["requests"], "started": None, "ended": None,
+                     "wall_seconds": None, "status": "complete", "usage_gaps": label["partial"]}
+        else:
+            adapter = "codex"
+            thread, turn = key
+            if thread not in sessions:
+                try:
+                    sessions[thread] = read_turns(session_path(thread, codex_home))
+                except (OSError, ValueError, KeyError):
+                    sessions[thread] = {}
+                    incomplete_sources.add(thread)
+            entry = sessions[thread].get(turn)
         tokens = Counter()
         amount, unpriced = Decimal(0), 0
         models = set()
@@ -207,7 +231,7 @@ def report(ledger, codex_home, rate_card):
             measurement = "complete"
         row = {
             "case": label["case"], "stage": label["stage"], "measurement": measurement,
-            "variant": label.get("variant"),
+            "variant": label.get("variant"), "adapter": adapter,
             "started": entry["started"] if entry else None, "ended": entry["ended"] if entry else None,
             "turn_status": entry["status"] if entry else None,
             "wall_seconds": entry["wall_seconds"] if entry else None,
@@ -217,6 +241,7 @@ def report(ledger, codex_home, rate_card):
         rows.append(row)
         groups[label["case"]].append(row)
         variants[row["variant"] or "unlabeled"].append(row)
+        adapters[adapter].append(row)
     results = {key: {**cases.get(key, {}), **aggregate(groups[key])} for key in sorted(cases.keys() | groups.keys())}
     for result in results.values():
         result.pop("case", None)
@@ -226,7 +251,7 @@ def report(ledger, codex_home, rate_card):
     overall = aggregate(rows)
     all_recorded_priced = overall["api_equivalent_usd"]
     return {
-        "rate_card": rate_card["id"], "ledger_coverage": "labeled local turns only",
+        "rate_card": rate_card["id"], "ledger_coverage": "labeled Codex turns and imported request usage",
         "cost_basis": "Standard API model-token estimate; actual Codex charges are separate",
         "scope": overall, "shared_overhead": aggregate(groups["overhead"]),
         "published_prs": len(published), "merged_prs": len(merged),
@@ -238,6 +263,7 @@ def report(ledger, codex_home, rate_card):
         ),
         "unavailable_or_invalid_traces": len(incomplete_sources),
         "cases": results, "variants": {key: aggregate(group) for key, group in sorted(variants.items())},
+        "adapters": {key: aggregate(group) for key, group in sorted(adapters.items())},
         "turns": rows,
     }
 
@@ -253,6 +279,14 @@ def main():
     mark.add_argument("--thread", default=os.environ.get("CODEX_THREAD_ID"))
     mark.add_argument("--turn")
     mark.add_argument("--variant", help="Experiment variant, for example baseline or graphify")
+    imported = commands.add_parser("import-usage", help="Import measured per-request counters from another agent")
+    imported.add_argument("case")
+    imported.add_argument("stage", choices=STAGES)
+    imported.add_argument("requests", type=Path)
+    imported.add_argument("--adapter", required=True)
+    imported.add_argument("--run", required=True, help="Stable UUID for this run; re-imports replace it")
+    imported.add_argument("--variant")
+    imported.add_argument("--partial", action="store_true", help="Some request records are missing")
     outcome = commands.add_parser("outcome", help="Record an observed case or PR outcome")
     outcome.add_argument("case")
     outcome.add_argument("status", choices=STATUSES)
@@ -270,11 +304,20 @@ def main():
             return
         if not CASE.fullmatch(args.case):
             raise ValueError("Use a case ID, e.g. owner/repo#123 or overhead")
-        if args.command == "mark":
+        if args.command in {"mark", "import-usage"}:
             if args.variant is not None and (
                 args.variant == "unlabeled" or not VARIANT.fullmatch(args.variant)
             ):
                 raise ValueError("Use a lowercase variant name (letters, numbers, hyphens)")
+        if args.command == "import-usage":
+            if not VARIANT.fullmatch(args.adapter) or not UUID.fullmatch(args.run):
+                raise ValueError("Provide a lowercase adapter name and a stable run UUID")
+            append_event(args.ledger, {
+                "kind": "usage", "adapter": args.adapter, "run": args.run, "case": args.case,
+                "stage": args.stage, "variant": args.variant, "partial": args.partial,
+                "requests": external_requests(args.requests),
+            })
+        elif args.command == "mark":
             if args.thread is None:
                 raise ValueError("This host did not expose a thread ID; pass --thread")
             turns = read_turns(session_path(args.thread, args.codex_home))
@@ -311,7 +354,7 @@ def main():
                 "ci": args.ci, "human_minutes": args.human_minutes, "review_rounds": args.review_rounds,
                 "actual_usd": str(amount) if amount is not None else None,
             })
-    except (OSError, ValueError, ArithmeticError, KeyError) as exc:
+    except (OSError, ValueError, ArithmeticError, KeyError, TypeError) as exc:
         parser.error(str(exc))
 
 
