@@ -2,7 +2,7 @@
 
 Open-source software factory.
 
-Factorymaxxed prepares patches with a coding agent, independently verifies them, and follows upstream pull requests through review. Coding agents exchange a public task brief and Git patch. Only the trusted publisher uses GitHub credentials.
+Factorymaxxed prepares patches with a coding agent, independently verifies them, and follows upstream pull requests through review. Coding agents exchange a public task brief and Git patch. GitHub write credentials stay on the trusted host.
 
 ## Quick start
 
@@ -40,4 +40,4 @@ The release gate checks documented evidence about scope, duplication, before-and
 
 For real-world outcomes, record reproducibility, CI at the published revision, review rounds, merges, and interventions. Compare similar issues under comparable budgets and project rules. Count failures and work that did not produce a PR.
 
-[Contribution guide](CONTRIBUTING.md) · [OpenAI API rate card](https://developers.openai.com/api/docs/pricing)
+[Agent guide](AGENTS.md) · [Contribution guide](CONTRIBUTING.md) · [OpenAI API rate card](https://developers.openai.com/api/docs/pricing)
