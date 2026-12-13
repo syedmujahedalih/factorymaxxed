@@ -22,6 +22,7 @@ APPROVALS = {"policy_reviewed", "no_duplicate", "outgoing_content_reviewed"}
 PLAN_FIELDS = {"upstream", "fork", "account", "issue", "base", "base_sha", "head_sha",
                "image", "timeout", "regressions", "title", "summary", "verification_summary",
                "approvals"}
+OPTIONAL_PLAN_FIELDS = {"probe_runner"}
 DISCLOSURE = "Prepared and verified with a Codex-assisted software factory."
 PRIVATE_TEXT = re.compile(
     r"[\x00-\x1f\x7f]|https?://|@[\w-]|(?:^|\s)(?:/|~/|[A-Za-z]:\\)|"
@@ -30,7 +31,7 @@ PRIVATE_TEXT = re.compile(
 
 
 def validate_plan(plan):
-    if not isinstance(plan, dict) or set(plan) != PLAN_FIELDS:
+    if not isinstance(plan, dict) or set(plan) - OPTIONAL_PLAN_FIELDS != PLAN_FIELDS:
         raise Blocked("Use exactly the documented release-plan fields")
     for key in ("upstream", "fork"):
         if not REPOSITORY.fullmatch(plan[key]) or plan[key].endswith((".", ".git")):
@@ -49,17 +50,22 @@ def validate_plan(plan):
             raise Blocked(f"Review the public {name} for length, links, mentions, or private text")
     if type(plan["timeout"]) is not int or not 1 <= plan["timeout"] <= 600:
         raise Blocked("Set a test timeout of 1–600 seconds")
-    args = plan["regressions"]
-    if not isinstance(args, list) or not args or any(
-        not isinstance(arg, str) or not arg or "\0" in arg for arg in args
-    ):
+    if not is_argv(plan["regressions"]):
         raise Blocked("Set the reviewed regression command as an argv array")
+    if "probe_runner" in plan and not is_argv(plan["probe_runner"]):
+        raise Blocked("Set the reviewed probe runner as an argv array, such as [\"sh\"]")
     approvals = plan["approvals"]
     if not isinstance(approvals, dict) or set(approvals) != APPROVALS or any(
         value is not True for value in approvals.values()
     ):
         raise Blocked("Complete policy, duplication, and outgoing-content review first")
     return plan
+
+
+def is_argv(args):
+    return isinstance(args, list) and bool(args) and all(
+        isinstance(arg, str) and arg and "\0" not in arg for arg in args
+    )
 
 
 def case_id(plan):

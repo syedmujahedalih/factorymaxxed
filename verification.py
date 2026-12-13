@@ -13,7 +13,8 @@ import uuid
 
 SHA = re.compile(r"[0-9a-f]{40}")
 IMAGE = re.compile(r"(?:[a-z0-9./:-]+@)?sha256:[0-9a-f]{64}")
-PROBE_PATH = ".factorymaxxed-probe.py"
+PROBE_PATH = ".factorymaxxed-probe"
+DEFAULT_PROBE_RUNNER = ("python3",)
 BUG_PRESENT = 10
 
 
@@ -139,7 +140,7 @@ def verify(plan, repo: Path, probe: bytes, context: str, run=isolated_test):
     base_source = bundle(repo, base, probe)
     head_source = bundle(repo, head, probe)
     checks = {}
-    command = ["python3", PROBE_PATH]
+    command = [*plan.get("probe_runner", DEFAULT_PROBE_RUNNER), PROBE_PATH]
     for name, source, argv, expected in (
         ("base_reproduces", base_source, command, BUG_PRESENT),
         ("head_fixes", head_source, command, 0),
