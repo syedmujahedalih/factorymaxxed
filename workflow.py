@@ -22,6 +22,8 @@ BASE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_./-]{0,99}")
 PLAN_FIELDS = {"upstream", "fork", "account", "issue", "base", "base_sha", "head_sha",
                "image", "timeout", "regressions", "title", "summary", "verification_summary",
                "agent"}
+# Plans may add a probe runner; plans without one run the probe with python3.
+OPTIONAL_PLAN_FIELDS = {"probe_runner"}
 # Plans written before the allowlist carry per-PR approvals and no agent. They stay valid
 # without rewriting, so their verification receipts still match, and every check still applies.
 APPROVALS = {"policy_reviewed", "no_duplicate", "outgoing_content_reviewed"}
@@ -62,7 +64,8 @@ LIMITS = {"max_open_prs": 1, "repo_prs_per_week": 1, "agent_prs_per_day": 2, "re
 
 
 def validate_plan(plan):
-    if not isinstance(plan, dict) or set(plan) not in (PLAN_FIELDS, LEGACY_PLAN_FIELDS):
+    if not isinstance(plan, dict) or (
+            set(plan) - OPTIONAL_PLAN_FIELDS not in (PLAN_FIELDS, LEGACY_PLAN_FIELDS)):
         raise Blocked("Use exactly the documented release-plan fields")
     for key in ("upstream", "fork"):
         if not REPOSITORY.fullmatch(plan[key]) or plan[key].endswith((".", ".git")):
@@ -81,11 +84,10 @@ def validate_plan(plan):
             raise Blocked(f"Review the public {name} for length, links, mentions, or private text")
     if type(plan["timeout"]) is not int or not 1 <= plan["timeout"] <= 600:
         raise Blocked("Set a test timeout of 1–600 seconds")
-    args = plan["regressions"]
-    if not isinstance(args, list) or not args or any(
-        not isinstance(arg, str) or not arg or "\0" in arg for arg in args
-    ):
+    if not is_argv(plan["regressions"]):
         raise Blocked("Set the reviewed regression command as an argv array")
+    if "probe_runner" in plan and not is_argv(plan["probe_runner"]):
+        raise Blocked("Set the reviewed probe runner as an argv array, such as [\"sh\"]")
     if "approvals" in plan:
         approvals = plan["approvals"]
         if not isinstance(approvals, dict) or set(approvals) != APPROVALS or any(
@@ -95,6 +97,12 @@ def validate_plan(plan):
     elif not isinstance(plan["agent"], str) or not VARIANT.fullmatch(plan["agent"]):
         raise Blocked("Name the coding agent that wrote the patch, for example codex or claude-code")
     return plan
+
+
+def is_argv(args):
+    return isinstance(args, list) and bool(args) and all(
+        isinstance(arg, str) and arg and "\0" not in arg for arg in args
+    )
 
 
 def agent(plan):
