@@ -455,9 +455,10 @@ def publish(plan, repo, directory, github, now=None):
     # finds the PR by its branch and records it, or keeps blocking while the outcome is unknown.
     request = create_request(plan)
     state[case] = {"status": "pending", "upstream": upstream, "head_sha": plan["head_sha"],
-                   "agent": agent(plan), "created_at": now.isoformat(), "request": request}
+                   "agent": agent(plan), "created_at": now.isoformat(), "request": request,
+                   "plan_sha256": fingerprint(plan)}
     save_json(statefile, state)
-    return {"status": "handoff", "upstream": upstream, "request": request}
+    return {"status": "handoff", "upstream": upstream, "case": case, "request": request}
 
 
 def main():

@@ -9,6 +9,11 @@ import tempfile
 import unittest
 from unittest import mock
 
+import json
+import stat
+from urllib.error import HTTPError, URLError
+
+import publisher
 from verification import BUG_PRESENT, Blocked, fingerprint, git, verify
 from worker import brief, import_patch, parse_brief
 from workflow import (
@@ -97,6 +102,38 @@ class FakeGitHub(GitHub):
     def push(self, repo, plan):
         self.pushes += 1
         self.remote_head = plan["head_sha"]
+
+
+TOKEN = "ghp_" + "t0" * 18
+
+
+class FakeRestServer:
+    """Answers the publisher's REST calls from FakeGitHub's state. Nothing leaves the process."""
+
+    def __init__(self, github, login="worker"):
+        self.github = github
+        self.login = login
+        self.calls = []
+        self.fail_post = None
+
+    def __call__(self, request, timeout):
+        assert request.full_url.startswith("https://api.github.com/") and timeout == 30
+        method, path = request.get_method(), request.full_url[len("https://api.github.com/"):]
+        payload = json.loads(request.data) if request.data else None
+        self.calls.append((method, path, request.get_header("Authorization"), payload))
+        upstream = self.github.plan["upstream"]
+        if method == "GET" and path == "user":
+            body = {"login": self.login}
+        elif method == "GET" and path.startswith(f"repos/{upstream}/pulls?"):
+            body = [self.github.row] if self.github.row else []
+        elif method == "POST" and path == f"repos/{upstream}/pulls":
+            self.github.connector_create({**payload, "repository": upstream})
+            if self.fail_post:
+                raise self.fail_post
+            body = self.github.row
+        else:
+            raise AssertionError((method, path))
+        return io.BytesIO(json.dumps(body).encode())
 
 
 class WorkflowTest(unittest.TestCase):
@@ -456,3 +493,114 @@ class WorkflowTest(unittest.TestCase):
         save_json(self.state / "publications.json", records)
         with self.assertRaisesRegex(Blocked, "paused"):
             publish(self.plan, self.repo, self.state, self.github, NOW)
+
+    def publisher_state(self):
+        return read_json(self.state / "publications.json", {})["upstream/project#1"]
+
+    def test_publisher_creates_the_handoff_once_and_publish_reconciles(self):
+        self.record_verification()
+        handoff = publish(self.plan, self.repo, self.state, self.github)
+        self.assertEqual(handoff["case"], "upstream/project#1")
+        self.assertEqual(self.publisher_state()["plan_sha256"], fingerprint(self.plan))
+        server = FakeRestServer(self.github)
+        result = publisher.create(self.state, handoff["case"], publisher.Rest(TOKEN, opener=server), NOW)
+        self.assertEqual((result["status"], result["number"]), ("created", 3))
+        self.assertEqual(result["url"], "https://github.com/upstream/project/pull/3")
+        posts = [call for call in server.calls if call[0] == "POST"]
+        self.assertEqual(len(posts), 1)
+        self.assertEqual(posts[0][3], {key: handoff["request"][key] for key in
+                                       ("title", "head", "base", "body", "maintainer_can_modify")})
+        self.assertTrue(all(call[2] == f"Bearer {TOKEN}" for call in server.calls))
+        self.assertNotIn(TOKEN, json.dumps(result) + (self.state / "publications.json").read_text())
+        self.assertNotIn(TOKEN, repr(publisher.Rest(TOKEN)))
+        self.assertEqual(self.publisher_state()["submitted_number"], 3)
+        with self.assertRaisesRegex(Blocked, "already submitted"):
+            publisher.create(self.state, handoff["case"], publisher.Rest(TOKEN, opener=server))
+        pr = publish(self.plan, self.repo, self.state, self.github)
+        self.assertEqual((pr["status"], pr["number"]), ("open", 3))
+        with self.assertRaisesRegex(Blocked, "No pending handoff"):
+            publisher.create(self.state, handoff["case"], publisher.Rest(TOKEN, opener=server))
+        self.assertEqual((self.github.pushes, self.github.creates), (1, 1))
+
+    def test_publisher_timeout_never_posts_twice(self):
+        self.record_verification()
+        case = publish(self.plan, self.repo, self.state, self.github)["case"]
+        server = FakeRestServer(self.github)
+        server.fail_post = URLError("timed out")
+        with self.assertRaisesRegex(Blocked, "outcome is unknown"):
+            publisher.create(self.state, case, publisher.Rest(TOKEN, opener=server))
+        self.assertIn("submitted_at", self.publisher_state())
+        with self.assertRaisesRegex(Blocked, "already submitted"):
+            publisher.create(self.state, case, publisher.Rest(TOKEN, opener=server))
+        self.github.hide_next_pull = True
+        with self.assertRaisesRegex(Blocked, "handed off and is unresolved"):
+            publish(self.plan, self.repo, self.state, self.github)
+        self.assertEqual(publish(self.plan, self.repo, self.state, self.github)["status"], "open")
+        self.assertEqual(self.github.creates, 1)
+
+    def test_publisher_refuses_requests_that_did_not_pass_publish(self):
+        server = FakeRestServer(self.github)
+        rest = publisher.Rest(TOKEN, opener=server)
+        with self.assertRaisesRegex(Blocked, "No pending handoff"):
+            publisher.create(self.state, "upstream/project#1", rest)
+        self.record_verification()
+        case = publish(self.plan, self.repo, self.state, self.github)["case"]
+        original = read_json(self.state / "publications.json", {})
+        for message, change in (
+            ("malformed", lambda record: record["request"].update(maintainer_can_modify=True)),
+            ("malformed", lambda record: record["request"].update(body="No disclosure.")),
+            ("malformed", lambda record: record["request"].update(repository="other/project")),
+            ("malformed", lambda record: record["request"].update(head="worker:main")),
+            ("malformed", lambda record: record["request"].update(extra=True)),
+            ("passing verification", lambda record: record.update(plan_sha256="0" * 64)),
+            ("passing verification", lambda record: record.pop("plan_sha256")),
+        ):
+            with self.subTest(message):
+                changed = json.loads(json.dumps(original))
+                change(changed[case])
+                save_json(self.state / "publications.json", changed)
+                with self.assertRaisesRegex(Blocked, message):
+                    publisher.create(self.state, case, rest)
+        save_json(self.state / "publications.json", original)
+        allowlist = read_json(self.state / "allowlist.json", {})
+        save_json(self.state / "allowlist.json", {})
+        with self.assertRaisesRegex(Blocked, "allowlist"):
+            publisher.create(self.state, case, rest)
+        save_json(self.state / "allowlist.json", allowlist)
+        with self.assertRaisesRegex(Blocked, "different account"):
+            publisher.create(self.state, case, publisher.Rest(TOKEN, opener=FakeRestServer(self.github, "other")))
+        self.github.connector_create({**original[case]["request"]})
+        self.github.creates = 0
+        with self.assertRaisesRegex(Blocked, "already exists"):
+            publisher.create(self.state, case, rest)
+        self.assertNotIn("submitted_at", self.publisher_state())
+        self.assertFalse([call for call in server.calls if call[0] == "POST"])
+        self.assertEqual(self.github.creates, 0)
+
+    def test_publisher_token_stays_private(self):
+        with mock.patch.dict(os.environ, {publisher.TOKEN_VARIABLE: f" {TOKEN}\n"}):
+            self.assertEqual(publisher.read_token(), TOKEN)
+        with mock.patch.dict(os.environ, {publisher.TOKEN_VARIABLE: ""}), \
+                self.assertRaisesRegex(Blocked, publisher.TOKEN_VARIABLE):
+            publisher.read_token()
+        path = self.state / "token"
+        path.write_text(TOKEN + "\n")
+        path.chmod(0o644)
+        with self.assertRaisesRegex(Blocked, "mode 0600"):
+            publisher.read_token(path)
+        path.chmod(stat.S_IRUSR | stat.S_IWUSR)
+        self.assertEqual(publisher.read_token(path), TOKEN)
+        link = self.state / "link"
+        link.symlink_to(path)
+        with self.assertRaisesRegex(Blocked, "regular file"):
+            publisher.read_token(link)
+
+        def reject(request, timeout):
+            raise HTTPError(request.full_url, 401, f"Bad credentials {TOKEN}", {},
+                            io.BytesIO(f"token {TOKEN}".encode()))
+
+        with self.assertRaises(Blocked) as raised:
+            publisher.Rest(TOKEN, opener=reject).call("GET", "user")
+        self.assertEqual(str(raised.exception), "GitHub returned HTTP 401")
+        self.assertIsNone(raised.exception.__cause__)
+        self.assertTrue(raised.exception.__suppress_context__)
