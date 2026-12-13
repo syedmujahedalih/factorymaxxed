@@ -137,6 +137,7 @@ class WorkflowTest(unittest.TestCase):
             "summary": ["Different public text.", "Different technical result."],
             "image": ["sha256:" + "0" * 64],
             "regressions": [["true"], ["python3", "-m", "another_suite"]],
+            "probe_runner": [["sh"], ["node"]],
         }.items():
             for value in alternatives:
                 with self.subTest(key=key, value=value), self.assertRaisesRegex(Blocked, "exact release plan"):
@@ -165,6 +166,46 @@ class WorkflowTest(unittest.TestCase):
         for status in (1, 2, 125, 126, 127):
             with self.subTest(status=status), self.assertRaisesRegex(Blocked, "base_reproduces"):
                 verify(self.plan, self.repo, b"trusted probe", "fake-context", run=lambda *args: status)
+
+    def test_probe_runner_selects_the_probe_command(self):
+        commands = []
+
+        def record(_context, _image, _payload, argv, _timeout):
+            commands.append(argv)
+            return BUG_PRESENT if len(commands) % 3 == 1 else 0
+
+        verify(self.plan, self.repo, b"trusted probe", "fake-context", run=record)
+        verify({**self.plan, "probe_runner": ["sh"]}, self.repo, b"trusted probe", "fake-context", run=record)
+        self.assertEqual(commands[0], ["python3", ".factorymaxxed-probe.py"])
+        self.assertEqual(commands[3], ["sh", ".factorymaxxed-probe"])
+
+    def test_probe_file_name_matches_runner(self):
+        def run_in_bundle(_context, _image, payload, argv, _timeout):
+            # Like python3 or sh: a missing script path is a setup error.
+            with tarfile.open(fileobj=io.BytesIO(payload)) as bundle:
+                names = bundle.getnames()
+                if argv[-1] not in names:
+                    return 2
+                source = bundle.extractfile("calculator.py").read()
+            if argv[-1].startswith(".factorymaxxed-probe"):
+                return BUG_PRESENT if b"x - y" in source else 0
+            return 0
+
+        # An existing plan whose regression command calls the Python probe path.
+        existing = {**self.plan, "regressions": ["python3", ".factorymaxxed-probe.py"]}
+        receipt = verify(existing, self.repo, b"trusted probe", "fake-context", run=run_in_bundle)
+        self.assertEqual(receipt["checks"],
+                         {"base_reproduces": BUG_PRESENT, "head_fixes": 0, "head_regressions": 0})
+
+        shell = {**self.plan, "probe_runner": ["sh"], "regressions": ["sh", ".factorymaxxed-probe"]}
+        receipt = verify(shell, self.repo, b"trusted probe", "fake-context", run=run_in_bundle)
+        self.assertEqual(receipt["checks"],
+                         {"base_reproduces": BUG_PRESENT, "head_fixes": 0, "head_regressions": 0})
+
+    def test_invalid_probe_runner_blocks_plan(self):
+        for value in ([], "sh", [""], ["sh", "a\0b"], [1]):
+            with self.subTest(value=value), self.assertRaisesRegex(Blocked, "probe runner"):
+                validate_plan({**self.plan, "probe_runner": value})
 
     def test_missing_approval_blocks_plan(self):
         changed = copy.deepcopy(self.plan)

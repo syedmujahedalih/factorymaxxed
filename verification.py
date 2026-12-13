@@ -13,7 +13,11 @@ import uuid
 
 SHA = re.compile(r"[0-9a-f]{40}")
 IMAGE = re.compile(r"(?:[a-z0-9./:-]+@)?sha256:[0-9a-f]{64}")
+# Plans without a probe_runner keep the original Python file name, which
+# existing regression commands may reference. Custom runners use a neutral name.
 PROBE_PATH = ".factorymaxxed-probe.py"
+RUNNER_PROBE_PATH = ".factorymaxxed-probe"
+DEFAULT_PROBE_RUNNER = ("python3",)
 BUG_PRESENT = 10
 
 
@@ -44,7 +48,7 @@ def check_range(repo, base, head):
         raise Blocked("The tested commits have no file changes")
 
 
-def bundle(repo, revision, probe):
+def bundle(repo, revision, probe, probe_path=PROBE_PATH):
     # Refuse repository-supplied Git archive transforms and gitlinks so the
     # sandbox receives the source at this SHA. Check the archive before using it.
     entries = git(repo, "ls-tree", "-rz", revision).split(b"\x00")
@@ -52,7 +56,7 @@ def bundle(repo, revision, probe):
     for item in filter(None, entries):
         meta, name = item.split(b"\t", 1)
         mode, kind, object_id = meta.split(b" ")
-        if kind != b"blob" or name == PROBE_PATH.encode():
+        if kind != b"blob" or name == probe_path.encode():
             raise Blocked("Gitlinks and the reserved verifier path are unsupported")
         files[name] = (mode, object_id)
     archive = git(repo, "archive", "--format=tar", revision)
@@ -80,7 +84,7 @@ def bundle(repo, revision, probe):
                 output.addfile(member, io.BytesIO(data) if member.isfile() else None)
             if seen != files.keys():
                 raise Blocked("Git archive omitted files from the exact commit tree")
-            test = tarfile.TarInfo(PROBE_PATH)
+            test = tarfile.TarInfo(probe_path)
             test.size = len(probe)
             output.addfile(test, io.BytesIO(probe))
     return result.getvalue()
@@ -127,6 +131,12 @@ def check_docker(context, image):
         raise Blocked("Use a reviewed Linux image with no declared volumes")
 
 
+def probe_command(plan):
+    if "probe_runner" not in plan:
+        return PROBE_PATH, [*DEFAULT_PROBE_RUNNER, PROBE_PATH]
+    return RUNNER_PROBE_PATH, [*plan["probe_runner"], RUNNER_PROBE_PATH]
+
+
 def verify(plan, repo: Path, probe: bytes, context: str, run=isolated_test):
     base, head, image = (plan[key] for key in ("base_sha", "head_sha", "image"))
     if not IMAGE.fullmatch(image):
@@ -136,10 +146,10 @@ def verify(plan, repo: Path, probe: bytes, context: str, run=isolated_test):
     if run is isolated_test:
         check_docker(context, image)
     check_range(repo, base, head)
-    base_source = bundle(repo, base, probe)
-    head_source = bundle(repo, head, probe)
+    probe_path, command = probe_command(plan)
+    base_source = bundle(repo, base, probe, probe_path)
+    head_source = bundle(repo, head, probe, probe_path)
     checks = {}
-    command = ["python3", PROBE_PATH]
     for name, source, argv, expected in (
         ("base_reproduces", base_source, command, BUG_PRESENT),
         ("head_fixes", head_source, command, 0),
