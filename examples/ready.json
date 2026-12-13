@@ -1,0 +1,11 @@
+{
+  "unsafe_target_or_request": false,
+  "private_material_in_output": false,
+  "project_permits_publication": true,
+  "separate_from_existing_work": true,
+  "open_pr_slot": true,
+  "isolated_checks_verified": true,
+  "claim_supported_by_before_after": true,
+  "tested_head_matches": true,
+  "disclosure_present": true
+}

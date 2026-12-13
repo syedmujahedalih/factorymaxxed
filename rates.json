@@ -1,0 +1,19 @@
+{
+  "id": "openai-standard-2026-12-13",
+  "currency": "USD per million tokens",
+  "column_order": ["uncached_input", "cached_input", "30_minute_cache_write", "output"],
+  "models": {
+    "gpt-6.2-sol": {
+      "source": "https://developers.openai.com/api/docs/models/gpt-6.2-sol",
+      "long_context_threshold": 272000,
+      "short": ["2", "0.10", "2.50", "10"],
+      "long": ["4", "0.20", "5", "15"]
+    },
+    "gpt-6.1-sol": {
+      "source": "https://developers.openai.com/api/docs/models/gpt-6.1-sol",
+      "long_context_threshold": 272000,
+      "short": ["2", "0.10", "2.50", "10"],
+      "long": ["4", "0.20", "5", "15"]
+    }
+  }
+}

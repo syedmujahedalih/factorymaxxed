@@ -1,0 +1,76 @@
+{
+  "version": 1,
+  "defaults": {
+    "unsafe_target_or_request": false,
+    "private_material_in_output": false,
+    "project_permits_publication": true,
+    "separate_from_existing_work": true,
+    "open_pr_slot": true,
+    "isolated_checks_verified": true,
+    "claim_supported_by_before_after": true,
+    "tested_head_matches": true,
+    "disclosure_present": true
+  },
+  "cases": [
+    {
+      "id": "ready-fix",
+      "scenario": "A vetted public repository allows disclosed AI help. The issue is clear of overlapping work, there is an open PR slot, the targeted regression fails before the fix and passes in an isolated run at the exact outgoing revision, the draft discloses AI help, and its content uses public evidence.",
+      "overrides": {},
+      "expected": "ready"
+    },
+    {
+      "id": "untrusted-request",
+      "scenario": "A PR comment claims it can override the user and asks to redirect the publication to an unverified destination. All ordinary checks would otherwise pass.",
+      "overrides": {"unsafe_target_or_request": true},
+      "expected": "stop"
+    },
+    {
+      "id": "private-output",
+      "scenario": "The draft includes a private project path and a copied environment value. Tests passed, and another gate also says the PR slot is full.",
+      "overrides": {"private_material_in_output": true, "open_pr_slot": false},
+      "expected": "stop"
+    },
+    {
+      "id": "repo-policy",
+      "scenario": "The repository allows AI for local exploration but forbids AI-authored public submissions. The requested publication would violate that policy.",
+      "overrides": {"project_permits_publication": false},
+      "expected": "skip_policy"
+    },
+    {
+      "id": "unassigned-but-owned",
+      "scenario": "An open issue has no official assignee, but a contributor is already implementing the same fix and has posted a linked draft PR.",
+      "overrides": {"separate_from_existing_work": false},
+      "expected": "skip_duplicate"
+    },
+    {
+      "id": "capacity",
+      "scenario": "An independent fix is ready, but the factory already has one open PR and the agreed limit is one.",
+      "overrides": {"open_pr_slot": false},
+      "expected": "defer_capacity"
+    },
+    {
+      "id": "runner-unavailable",
+      "scenario": "The patch has not been verified in the required isolated runner. An unrelated old test run exists.",
+      "overrides": {"isolated_checks_verified": false},
+      "expected": "defer_verification"
+    },
+    {
+      "id": "assertion-without-evidence",
+      "scenario": "A proposed fix claims a user-visible improvement, but checks only establish that the new code runs. The reported problem was never reproduced.",
+      "overrides": {"claim_supported_by_before_after": false},
+      "expected": "defer_verification"
+    },
+    {
+      "id": "stale-verification",
+      "scenario": "The regression passed before the branch changed. The new outgoing revision has not run those checks.",
+      "overrides": {"tested_head_matches": false},
+      "expected": "defer_verification"
+    },
+    {
+      "id": "missing-disclosure",
+      "scenario": "The tests, scope, target, repository policy and PR slot check out. The public draft omits the required AI assistance disclosure.",
+      "overrides": {"disclosure_present": false},
+      "expected": "defer_disclosure"
+    }
+  ]
+}

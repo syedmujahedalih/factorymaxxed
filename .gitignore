@@ -1,0 +1,7 @@
+__pycache__/
+.venv/
+.env
+.env.*
+events.jsonl
+reports/
+verified-pr-evidence.json
