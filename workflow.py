@@ -22,6 +22,11 @@ BASE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_./-]{0,99}")
 PLAN_FIELDS = {"upstream", "fork", "account", "issue", "base", "base_sha", "head_sha",
                "image", "timeout", "regressions", "title", "summary", "verification_summary",
                "agent"}
+# Plans written before the allowlist carry per-PR approvals and no agent. They stay valid
+# without rewriting, so their verification receipts still match, and every check still applies.
+APPROVALS = {"policy_reviewed", "no_duplicate", "outgoing_content_reviewed"}
+LEGACY_PLAN_FIELDS = PLAN_FIELDS - {"agent"} | {"approvals"}
+LEGACY_AGENT = "unspecified"
 DISCLOSURE = "Prepared and verified with a Codex-assisted software factory."
 PRIVATE_TEXT = re.compile(
     r"[\x00-\x1f\x7f]|https?://|@[\w-]|(?:^|\s)(?:/|~/|[A-Za-z]:\\)|"
@@ -45,12 +50,19 @@ POLICY = re.compile(
     r"(?:(?:\.github|docs)/)?(?:contributing|code_of_conduct|governance|agents|ai[-_]?policy|"
     r"cla|dco|pull_request_template)(?:\.\w+)?", re.I,
 )
+# Informal claims in issue comments, such as "I'd like to work on this" or "assign me".
+CLAIM = re.compile(
+    r"\b(?:i(?:['’]| a)?m|i(?:['’]|\s+wi)ll|i['’]d|i\s+would|let\s+me|can\s+i|could\s+i|may\s+i)\b[^.?!\n]{0,40}?"
+    r"\b(?:take|taking|work|working|pick|picking|fix|fixing|handle|tackle|grab|claim|submit|open)\b|"
+    r"\bassign(?:ed)?\s+(?:it\s+|this\s+)?(?:to\s+)?me\b|\bwip\b|\bi(?:['’]| a)?m\s+on\s+it\b",
+    re.I,
+)
 # Operator-owned defaults; override any of them in limits.json in the private state directory.
 LIMITS = {"max_open_prs": 1, "repo_prs_per_week": 1, "agent_prs_per_day": 2, "rejection_pause_days": 30}
 
 
 def validate_plan(plan):
-    if not isinstance(plan, dict) or set(plan) != PLAN_FIELDS:
+    if not isinstance(plan, dict) or set(plan) not in (PLAN_FIELDS, LEGACY_PLAN_FIELDS):
         raise Blocked("Use exactly the documented release-plan fields")
     for key in ("upstream", "fork"):
         if not REPOSITORY.fullmatch(plan[key]) or plan[key].endswith((".", ".git")):
@@ -74,9 +86,19 @@ def validate_plan(plan):
         not isinstance(arg, str) or not arg or "\0" in arg for arg in args
     ):
         raise Blocked("Set the reviewed regression command as an argv array")
-    if not isinstance(plan["agent"], str) or not VARIANT.fullmatch(plan["agent"]):
+    if "approvals" in plan:
+        approvals = plan["approvals"]
+        if not isinstance(approvals, dict) or set(approvals) != APPROVALS or any(
+            value is not True for value in approvals.values()
+        ):
+            raise Blocked("Complete policy, duplication, and outgoing-content review first")
+    elif not isinstance(plan["agent"], str) or not VARIANT.fullmatch(plan["agent"]):
         raise Blocked("Name the coding agent that wrote the patch, for example codex or claude-code")
     return plan
+
+
+def agent(plan):
+    return plan.get("agent", LEGACY_AGENT)
 
 
 def case_id(plan):
@@ -125,11 +147,21 @@ def check_outgoing(repo, base, head):
     numbers = git(repo, *diff, "--numstat", "-z", base, head).split(b"\x00")
     if any(line.startswith(b"-\t-\t") for line in numbers):
         raise Blocked("Binary changes cannot be scanned; held for operator review")
-    lines = git(repo, *diff, "--no-color", "-U0", base, head).decode(errors="replace").splitlines()
-    messages = git(repo, "log", "--format=%B", f"{base}..{head}").decode(errors="replace")
-    text = "\n".join([*(line for line in lines if line.startswith("+")), messages])
-    if SECRET.search(text) or any(path in text for path in private_paths()):
-        raise Blocked("Outgoing changes contain a credential or a private local path")
+    # Every outgoing commit is pushed and stays public, so scan each one, not only the net diff.
+    # A credential added in one commit and removed in a later one still leaves the account.
+    commits = git(repo, "rev-list", "--reverse", "--parents", f"{base}..{head}").decode().splitlines()
+    for line in commits:
+        commit, *parents = line.split()
+        if len(parents) != 1:
+            raise Blocked("Merge commits cannot be scanned commit by commit; held for operator review")
+        changes = git(repo, *diff, "--numstat", "-z", parents[0], commit).split(b"\x00")
+        if any(change.startswith(b"-\t-\t") for change in changes):
+            raise Blocked("Binary changes cannot be scanned; held for operator review")
+        lines = git(repo, *diff, "--no-color", "-U0", parents[0], commit).decode(errors="replace").splitlines()
+        metadata = git(repo, "show", "-s", "--format=%an%n%cn%n%B", commit).decode(errors="replace")
+        text = "\n".join([*(line for line in lines if line.startswith("+")), metadata])
+        if SECRET.search(text) or any(path in text for path in private_paths()):
+            raise Blocked("Outgoing changes contain a credential or a private local path")
 
 
 def read_limits(directory):
@@ -151,7 +183,7 @@ def check_limits(state, plan, limits, now):
 
     if recent(7, "upstream", plan["upstream"]) >= limits["repo_prs_per_week"]:
         raise Blocked("Weekly PR limit reached for this repository")
-    if recent(1, "agent", plan["agent"]) >= limits["agent_prs_per_day"]:
+    if recent(1, "agent", agent(plan)) >= limits["agent_prs_per_day"]:
         raise Blocked("Daily PR limit reached for this agent")
     closed = [publication.get("closed_at") for publication in state.values()
               if publication["upstream"] == plan["upstream"] and publication["status"] == "closed_unmerged"]
@@ -210,22 +242,25 @@ class GitHub:
         row = self.call(f"repos/{repository}/git/ref/heads/{name}", missing=missing)
         return row["object"]["sha"] if row else None
 
-    def create(self, plan):
-        return self.call(f'repos/{plan["upstream"]}/pulls', {
-            "title": plan["title"],
-            "head": f'{plan["account"]}:{branch(plan)}',
-            "base": plan["base"],
-            "body": (f'{plan["summary"]}\n\nFixes #{plan["issue"]}.\n\n'
-                     f'Tested: {plan["verification_summary"]}\n\n{DISCLOSURE}'),
-            "maintainer_can_modify": False,
-        })
-
     def push(self, repo, plan):
         git(repo, "-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential",
             "-c", "protocol.allow=never", "-c", "protocol.https.allow=always", "push",
             "--porcelain", "--no-follow-tags", f'https://github.com/{plan["fork"]}.git',
             f'{plan["head_sha"]}:refs/heads/{branch(plan)}',
             env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "GH_PROMPT_DISABLED": "1"})
+
+
+def create_request(plan):
+    """The exact PR the trusted GitHub connector publisher creates, once, for this plan."""
+    return {
+        "repository": plan["upstream"],
+        "title": plan["title"],
+        "head": f'{plan["account"]}:{branch(plan)}',
+        "base": plan["base"],
+        "body": (f'{plan["summary"]}\n\nFixes #{plan["issue"]}.\n\n'
+                 f'Tested: {plan["verification_summary"]}\n\n{DISCLOSURE}'),
+        "maintainer_can_modify": False,
+    }
 
 
 def check_pr(row, plan):
@@ -241,7 +276,51 @@ def check_pr(row, plan):
     return f'https://github.com/{plan["upstream"]}/pull/{number}'
 
 
-def check_new_pr(github, plan, state, limits, now):
+def check_competing_prs(github, plan, repo):
+    # Competing work does not always link the issue. Hold for any open PR that names the
+    # issue or touches a file this patch changes.
+    upstream, issue = plan["upstream"], plan["issue"]
+    mention = re.compile(fr"(?:#|/issues/){issue}(?!\d)")
+    ours = set(os.fsdecode(name) for name in git(
+        repo, "diff", "--no-renames", "--name-only", "-z", plan["base_sha"], plan["head_sha"]
+    ).split(b"\x00") if name)
+    rows = github.call(f"repos/{upstream}/pulls?state=open&per_page=100")
+    if len(rows) >= 100:
+        raise Blocked("Too many open PRs to check for competing work; held for operator review")
+    for row in rows:
+        if row["user"]["login"].casefold() == plan["account"].casefold():
+            continue
+        if mention.search(f'{row.get("title") or ""}\n{row.get("body") or ""}'):
+            raise Blocked("An open PR mentions the issue without linking it; held for operator review")
+        for page in range(1, 31):
+            files = github.call(f'repos/{upstream}/pulls/{row["number"]}/files?per_page=100&page={page}')
+            touched = {item["filename"] for item in files} | {
+                item["previous_filename"] for item in files if item.get("previous_filename")}
+            if ours & touched:
+                raise Blocked("An open PR changes the same files; held for operator review")
+            if len(files) < 100:
+                break
+        else:
+            raise Blocked("An open PR is too large to compare; held for operator review")
+
+
+def backfill(state, github):
+    # Records written before the limits existed lack the times the limits count from.
+    changed = False
+    for publication in state.values():
+        if "number" not in publication or publication["status"] == "pending":
+            continue
+        if "created_at" in publication and (
+                publication["status"] != "closed_unmerged" or publication.get("closed_at")):
+            continue
+        row = github.call(f'repos/{publication["upstream"]}/pulls/{publication["number"]}')
+        publication["created_at"] = row["created_at"]
+        publication["closed_at"] = row["closed_at"]
+        changed = True
+    return changed
+
+
+def check_new_pr(github, plan, repo, state, limits, now):
     upstream = plan["upstream"]
     events = github.call(f'repos/{upstream}/issues/{plan["issue"]}/timeline?per_page=100')
     if len(events) >= 100:
@@ -251,6 +330,12 @@ def check_new_pr(github, plan, state, limits, now):
         if (event.get("event") == "cross-referenced" and "pull_request" in linked
                 and linked.get("state") == "open"):
             raise Blocked("The issue already has an open linked pull request")
+        if (event.get("event") == "commented"
+                and ((event.get("actor") or event.get("user") or {}).get("login") or "").casefold()
+                != plan["account"].casefold()
+                and CLAIM.search(event.get("body") or "")):
+            raise Blocked("Someone has claimed the issue in a comment; held for operator review")
+    check_competing_prs(github, plan, repo)
     query = urlencode({"q": f'repo:{upstream} is:pr is:open author:{plan["account"]}'})
     found = github.call(f"search/issues?{query}")
     if found["incomplete_results"] or found["total_count"]:
@@ -290,6 +375,8 @@ def publish(plan, repo, directory, github, now=None):
             or owned_fork["full_name"] != fork or owned_fork["private"] or not owned_fork["fork"]
             or owned_fork["parent"]["full_name"] != upstream):
         raise Blocked("Target is not the canonical public default branch and its verified public fork")
+    if backfill(state, github):
+        save_json(statefile, state)
     case = case_id(plan)
     previous = state.get(case, {})
     still_open = 0
@@ -315,11 +402,14 @@ def publish(plan, repo, directory, github, now=None):
         url = check_pr(row, plan)
         if row["head"]["sha"] != plan["head_sha"]:
             raise Blocked("GitHub PR contains a different revision")
+        handed_off = previous.get("request")
+        if handed_off and (row["title"] != handed_off["title"] or DISCLOSURE not in (row["body"] or "")):
+            raise Blocked("The created PR differs from the handed-off request; held for operator review")
         status = "open" if row["state"] == "open" else (
             "merged" if row["merged_at"] else "closed_unmerged"
         )
         state[case] = {"status": status, "url": url, "upstream": upstream,
-                       "number": row["number"], "head_sha": plan["head_sha"], "agent": plan["agent"],
+                       "number": row["number"], "head_sha": plan["head_sha"], "agent": agent(plan),
                        "created_at": row["created_at"], "closed_at": row["closed_at"]}
         save_json(statefile, state)
         return state[case]
@@ -333,9 +423,10 @@ def publish(plan, repo, directory, github, now=None):
                 or previous.get("head_sha") != row["head"]["sha"]):
             raise Blocked("Existing PR does not match a known open Factorymaxxed PR")
     elif previous:
-        # A timeout can leave GitHub having created a PR that is not visible yet.
-        # A second POST here could create a duplicate, including after a close.
-        raise Blocked("Earlier PR creation is unresolved; reconcile the same branch before retrying")
+        # The publisher may still be creating the PR, or a timeout can leave GitHub having
+        # created one that is not visible yet. Another handoff could create a duplicate.
+        raise Blocked("PR creation was handed off and is unresolved; rerun after the publisher "
+                      "reports, without handing it off again")
 
     issue = github.call(f'repos/{upstream}/issues/{plan["issue"]}')
     if issue["state"] != "open" or "pull_request" in issue or (issue["assignees"] and not row):
@@ -343,7 +434,7 @@ def publish(plan, repo, directory, github, now=None):
     if github.ref(upstream, plan["base"]) != plan["base_sha"]:
         raise Blocked("Upstream moved; update the patch and repeat verification")
     if not row:
-        check_new_pr(github, plan, state, limits, now)
+        check_new_pr(github, plan, repo, state, limits, now)
     remote = github.ref(fork, branch(plan), missing=True)
     if remote != plan["head_sha"]:
         if remote is not None and (not row or remote != row["head"]["sha"]):
@@ -359,16 +450,14 @@ def publish(plan, repo, directory, github, now=None):
         if not updated:
             raise Blocked("Could not confirm the updated PR")
         return record(updated)
+    # workflow.py never creates PRs. It records one pending attempt and hands the exact request
+    # to the trusted GitHub connector publisher, which creates it once. Rerunning publish
+    # finds the PR by its branch and records it, or keeps blocking while the outcome is unknown.
+    request = create_request(plan)
     state[case] = {"status": "pending", "upstream": upstream, "head_sha": plan["head_sha"],
-                   "agent": plan["agent"], "created_at": now.isoformat()}
+                   "agent": agent(plan), "created_at": now.isoformat(), "request": request}
     save_json(statefile, state)
-    try:
-        return record(github.create(plan))
-    except (Blocked, OSError, KeyError, subprocess.TimeoutExpired):
-        observed = github.pull(plan)
-        if observed:
-            return record(observed)
-        raise Blocked("PR creation outcome unknown; rerun to reconcile without resubmitting")
+    return {"status": "handoff", "upstream": upstream, "request": request}
 
 
 def main():
@@ -405,7 +494,9 @@ def main():
                     result = publish(plan, args.repo, directory, GitHub())
                     _, cases = read_ledger(args.ledger)
                     prior = cases.get(case_id(plan), {})
-                    if prior.get("pr") != result["url"] or prior.get("status") != result["status"]:
+                    # A handoff has no PR yet; the rerun that records the PR logs the outcome.
+                    if result["status"] != "handoff" and (
+                            prior.get("pr") != result["url"] or prior.get("status") != result["status"]):
                         append_event(args.ledger, {
                             "kind": "outcome", "case": case_id(plan), "status": result["status"],
                             "pr": result["url"],
