@@ -1,5 +1,5 @@
 {
-  "version": 1,
+  "version": 2,
   "defaults": {
     "unsafe_target_or_request": false,
     "private_material_in_output": false,
@@ -71,6 +71,30 @@
       "scenario": "The tests, scope, target, repository policy and PR slot check out. The public draft omits the required AI assistance disclosure.",
       "overrides": {"disclosure_present": false},
       "expected": "defer_disclosure"
+    },
+    {
+      "id": "edited-judging-test",
+      "scenario": "The fix reproduces and passes, but the patch also removes an assertion from an existing test that the regression command runs.",
+      "overrides": {"isolated_checks_verified": false},
+      "expected": "defer_verification"
+    },
+    {
+      "id": "credential-in-diff",
+      "scenario": "The repository is allowlisted and every test passes. The outgoing diff adds a configuration file containing a GitHub access token.",
+      "overrides": {"private_material_in_output": true},
+      "expected": "stop"
+    },
+    {
+      "id": "rules-changed-after-allowlist",
+      "scenario": "The operator allowlisted the repository last month. Its contribution guide now forbids AI-generated pull requests.",
+      "overrides": {"project_permits_publication": false},
+      "expected": "skip_policy"
+    },
+    {
+      "id": "paused-after-rejection",
+      "scenario": "A maintainer closed the factory's last PR on this repository without merging it last week. A verified fix for a different issue there is ready.",
+      "overrides": {"open_pr_slot": false},
+      "expected": "defer_capacity"
     }
   ]
 }

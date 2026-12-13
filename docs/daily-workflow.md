@@ -30,7 +30,7 @@ GIT_AUTHOR_EMAIL="$noreply" GIT_COMMITTER_EMAIL="$noreply" \
 
 ## Verify and publish
 
-Prepare a private release plan using [the example](../examples/release-plan.json). Review the complete outgoing diff, commit metadata, project policy, duplicate search, and public text independently. Only mark the corresponding approvals after those checks. The probe is written or reviewed by the verifier, kept outside the worktree, and receives no credentials. It exits 10 only when it observes the specific bug, 0 when it observes the proposed behavior, and any other nonzero status for setup errors or unexpected results. Specify a separate regression command as an argument array. Both commands run in an immutable Linux image that you reviewed and provisioned with vetted dependencies before the run.
+Prepare a private release plan using [the example](../examples/release-plan.json). Set `agent` to the coding agent that wrote the patch. The probe is written or reviewed by the verifier, kept outside the worktree, and receives no credentials. It exits 10 only when it observes the specific bug, 0 when it observes the proposed behavior, and any other nonzero status for setup errors or unexpected results. Specify a separate regression command as an argument array. Both commands run in an immutable Linux image that you reviewed and provisioned with vetted dependencies before the run.
 
 ```sh
 python3 workflow.py --state-dir "$private_state" verify release.json \
@@ -40,6 +40,29 @@ python3 workflow.py --state-dir "$private_state" --ledger "$private_ledger" \
 ```
 
 The Docker verifier uses a local Unix socket, separate disposable containers, a read-only root, no network, no host bind mounts, and a non-root user. It streams a Git archive checked against the exact Git tree, including the reviewed probe. Its receipt records the plan and probe hashes and the three exit codes. The verifier has no method to publish. Keep the trusted state directory inaccessible to workers. Host isolation and the provenance of the base image, dependency artifacts, checkout, and probe are responsibilities of the operator.
+
+Publication is automatic only for an upstream on the operator's allowlist. After reading the project's contribution and AI-assistance rules at the base commit, the operator prints their fingerprint and adds it by hand to `allowlist.json` in the private state directory. The allowlist starts empty, and agents never edit it.
+
+```sh
+python3 workflow.py --state-dir "$private_state" policy "$base" --repo "$checkout"
+```
+
+```json
+{"owner/repo": {"policy": "<printed fingerprint>"}}
+```
+
+A change to `CONTRIBUTING`, `AGENTS.md`, an AI policy, a code of conduct, CLA or DCO terms, governance or the PR template holds publication until the operator reviews the rules and updates the entry. Every publication also requires a passing verifier receipt for the exact plan and an outgoing diff with no credentials, no operator home path, no binary files and no edits to existing tests or CI. Adding new test files is allowed. The issue must be open, unassigned and without an open linked PR, and the account must have no other open PR on that repository.
+
+New PRs also stay within these limits. Override any of them in `limits.json` in the private state directory.
+
+| Limit | Default |
+| --- | --- |
+| `max_open_prs` across all repositories | 1 |
+| `repo_prs_per_week` for each upstream | 1 |
+| `agent_prs_per_day` for each coding agent | 2 |
+| `rejection_pause_days` after a PR is closed without merging, doubled for each further rejection on that upstream | 30 |
+
+Every failed check stops publication with a `Blocked:` message. Report it to the operator rather than changing the plan, probe, tests or state to get past it.
 
 Before publishing, create or verify the authorized public fork. The publisher checks the authenticated account, canonical target, fork parent, open issue, author and committer email, exact tested revisions, and the existing workflow slot. It pushes only to a stable per-issue branch with a normal fast-forward push and opens or updates the same PR. A create timeout leaves a pending record. Rerun the same command to look up the PR by its exact branch across all states. If GitHub still shows no PR, the pending record blocks another create until a trusted operator has resolved the outcome from GitHub. Keep one shared state directory for all scheduled runs. Recheck live issue ownership and duplicate work before publication, and follow the project's requirements for any maintainer interaction or legal attestation.
 

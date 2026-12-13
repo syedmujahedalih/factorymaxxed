@@ -2,6 +2,7 @@
 
 import argparse
 from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 import fcntl
 import json
 import os
@@ -11,22 +12,41 @@ import subprocess
 import tempfile
 from urllib.parse import urlencode
 
-from tracker import STATE_DIR, append_event, read_ledger
-from verification import Blocked, BUG_PRESENT, check_range, fingerprint, git, verify
+from tracker import STATE_DIR, VARIANT, append_event, read_ledger
+from verification import Blocked, BUG_PRESENT, SHA, check_range, fingerprint, git, verify
 
 
 NAME = r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,99}"
 REPOSITORY = re.compile(fr"{NAME}/{NAME}")
 BASE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_./-]{0,99}")
-APPROVALS = {"policy_reviewed", "no_duplicate", "outgoing_content_reviewed"}
 PLAN_FIELDS = {"upstream", "fork", "account", "issue", "base", "base_sha", "head_sha",
                "image", "timeout", "regressions", "title", "summary", "verification_summary",
-               "approvals"}
+               "agent"}
 DISCLOSURE = "Prepared and verified with a Codex-assisted software factory."
 PRIVATE_TEXT = re.compile(
     r"[\x00-\x1f\x7f]|https?://|@[\w-]|(?:^|\s)(?:/|~/|[A-Za-z]:\\)|"
     r"gh[pousr]_[a-zA-Z0-9]+|github_pat_|sk-[a-zA-Z0-9]|BEGIN .*PRIVATE KEY", re.I,
 )
+# Credentials in source and commit messages. Word boundaries avoid matches inside names like "disk-".
+SECRET = re.compile(
+    r"\bgh[pousr]_[A-Za-z0-9]{20,}|\bgithub_pat_\w{20,}|\bsk-[A-Za-z0-9_-]{20,}|"
+    r"\bAKIA[0-9A-Z]{16}\b|\bxox[abposr]-[A-Za-z0-9-]{10,}|-----BEGIN [A-Z ]*PRIVATE KEY-----"
+)
+# Existing tests can be weakened to pass the regression run. CI judges the PR upstream.
+TESTS = re.compile(
+    r"(?:^|/)(?:tests?|__tests__|spec|testdata|fixtures)/|"
+    r"(?:^|/)(?:test_[^/]*|[^/]*_test\.\w+|[^/]*\.(?:test|spec)\.\w+|conftest\.py)$"
+)
+CI = re.compile(
+    r"^(?:\.github|\.circleci|\.buildkite|\.gitlab)/|"
+    r"^(?:\.gitlab-ci\.yml|\.travis\.yml|azure-pipelines\.yml|Jenkinsfile|tox\.ini|noxfile\.py|pytest\.ini)$"
+)
+POLICY = re.compile(
+    r"(?:(?:\.github|docs)/)?(?:contributing|code_of_conduct|governance|agents|ai[-_]?policy|"
+    r"cla|dco|pull_request_template)(?:\.\w+)?", re.I,
+)
+# Operator-owned defaults; override any of them in limits.json in the private state directory.
+LIMITS = {"max_open_prs": 1, "repo_prs_per_week": 1, "agent_prs_per_day": 2, "rejection_pause_days": 30}
 
 
 def validate_plan(plan):
@@ -54,11 +74,8 @@ def validate_plan(plan):
         not isinstance(arg, str) or not arg or "\0" in arg for arg in args
     ):
         raise Blocked("Set the reviewed regression command as an argv array")
-    approvals = plan["approvals"]
-    if not isinstance(approvals, dict) or set(approvals) != APPROVALS or any(
-        value is not True for value in approvals.values()
-    ):
-        raise Blocked("Complete policy, duplication, and outgoing-content review first")
+    if not isinstance(plan["agent"], str) or not VARIANT.fullmatch(plan["agent"]):
+        raise Blocked("Name the coding agent that wrote the patch, for example codex or claude-code")
     return plan
 
 
@@ -78,6 +95,73 @@ def locked_state(directory):
     with (directory / "workflow.lock").open("a", encoding="utf-8") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         yield directory
+
+
+def policy_fingerprint(repo, revision):
+    if not SHA.fullmatch(revision) or git(
+        repo, "rev-parse", "--verify", f"{revision}^{{commit}}"
+    ).strip().decode() != revision:
+        raise Blocked("Expected an exact commit SHA")
+    files = []
+    for item in filter(None, git(repo, "ls-tree", "-rz", "--full-tree", revision).split(b"\x00")):
+        meta, name = item.split(b"\t", 1)
+        if POLICY.fullmatch(os.fsdecode(name)):
+            files.append([os.fsdecode(name), meta.split(b" ")[2].decode()])
+    return fingerprint(sorted(files))
+
+
+def private_paths():
+    home = Path.home()
+    return [str(home)] if len(home.parts) > 2 else []
+
+
+def check_outgoing(repo, base, head):
+    diff = ("diff", "--no-ext-diff", "--no-textconv", "--no-renames")
+    names = git(repo, *diff, "--name-status", "-z", base, head).split(b"\x00")
+    fields = [os.fsdecode(field) for field in names]
+    for status, path in zip(fields[0::2], fields[1::2]):
+        if CI.search(path) or (status != "A" and TESTS.search(path)):
+            raise Blocked("The patch edits tests or CI that judge it; held for operator review")
+    numbers = git(repo, *diff, "--numstat", "-z", base, head).split(b"\x00")
+    if any(line.startswith(b"-\t-\t") for line in numbers):
+        raise Blocked("Binary changes cannot be scanned; held for operator review")
+    lines = git(repo, *diff, "--no-color", "-U0", base, head).decode(errors="replace").splitlines()
+    messages = git(repo, "log", "--format=%B", f"{base}..{head}").decode(errors="replace")
+    text = "\n".join([*(line for line in lines if line.startswith("+")), messages])
+    if SECRET.search(text) or any(path in text for path in private_paths()):
+        raise Blocked("Outgoing changes contain a credential or a private local path")
+
+
+def read_limits(directory):
+    limits = {**LIMITS, **read_json(directory / "limits.json", {})}
+    if limits.keys() != LIMITS.keys() or any(type(value) is not int or not 1 <= value <= 365
+                                             for value in limits.values()):
+        raise Blocked("Set only the documented limits, as whole numbers from 1 to 365")
+    return limits
+
+
+def moment(text):
+    return datetime.fromisoformat(text.replace("Z", "+00:00"))
+
+
+def check_limits(state, plan, limits, now):
+    def recent(days, key, value):
+        return sum(publication.get(key) == value and now - moment(publication["created_at"]) < timedelta(days=days)
+                   for publication in state.values() if publication.get("created_at"))
+
+    if recent(7, "upstream", plan["upstream"]) >= limits["repo_prs_per_week"]:
+        raise Blocked("Weekly PR limit reached for this repository")
+    if recent(1, "agent", plan["agent"]) >= limits["agent_prs_per_day"]:
+        raise Blocked("Daily PR limit reached for this agent")
+    closed = [publication.get("closed_at") for publication in state.values()
+              if publication["upstream"] == plan["upstream"] and publication["status"] == "closed_unmerged"]
+    if None in closed:
+        raise Blocked("Record when the rejected PR on this repository closed before publishing there again")
+    if closed:
+        # Each rejection on the same repository doubles the pause, up to a year.
+        pause = timedelta(days=min(365, limits["rejection_pause_days"] * 2 ** (len(closed) - 1)))
+        if now < max(map(moment, closed)) + pause:
+            raise Blocked("Repository paused after a maintainer closed a Factorymaxxed PR without merging")
 
 
 def read_json(path, default):
@@ -157,14 +241,39 @@ def check_pr(row, plan):
     return f'https://github.com/{plan["upstream"]}/pull/{number}'
 
 
-def publish(plan, repo, directory, github):
+def check_new_pr(github, plan, state, limits, now):
+    upstream = plan["upstream"]
+    events = github.call(f'repos/{upstream}/issues/{plan["issue"]}/timeline?per_page=100')
+    if len(events) >= 100:
+        raise Blocked("The issue has too much activity to check for linked work; held for operator review")
+    for event in events:
+        linked = (event.get("source") or {}).get("issue") or {}
+        if (event.get("event") == "cross-referenced" and "pull_request" in linked
+                and linked.get("state") == "open"):
+            raise Blocked("The issue already has an open linked pull request")
+    query = urlencode({"q": f'repo:{upstream} is:pr is:open author:{plan["account"]}'})
+    found = github.call(f"search/issues?{query}")
+    if found["incomplete_results"] or found["total_count"]:
+        raise Blocked("The account already has an open PR on this repository")
+    check_limits(state, plan, limits, now)
+
+
+def publish(plan, repo, directory, github, now=None):
+    now = now or datetime.now(timezone.utc)
     statefile = directory / "publications.json"
     state = read_json(statefile, {})
+    limits = read_limits(directory)
     proof = read_json(directory / f"{fingerprint(plan)}.json", {})
     if (proof.get("plan_sha256") != fingerprint(plan)
             or proof.get("checks") != {"base_reproduces": BUG_PRESENT, "head_fixes": 0, "head_regressions": 0}):
         raise Blocked("No passing verification for this exact release plan and Git SHAs")
     check_range(repo, plan["base_sha"], plan["head_sha"])
+    check_outgoing(repo, plan["base_sha"], plan["head_sha"])
+    rules = read_json(directory / "allowlist.json", {}).get(plan["upstream"])
+    if not isinstance(rules, dict) or set(rules) != {"policy"}:
+        raise Blocked("The upstream is not on the operator's allowlist")
+    if rules["policy"] != policy_fingerprint(repo, plan["base_sha"]):
+        raise Blocked("The upstream's contribution rules changed since allowlisting; held for operator review")
     account, upstream, fork = (plan[key] for key in ("account", "upstream", "fork"))
     identity = github.call("user")
     if identity["login"] != account:
@@ -183,6 +292,7 @@ def publish(plan, repo, directory, github):
         raise Blocked("Target is not the canonical public default branch and its verified public fork")
     case = case_id(plan)
     previous = state.get(case, {})
+    still_open = 0
     for other, publication in state.items():
         if other == case:
             continue
@@ -191,9 +301,15 @@ def publish(plan, repo, directory, github):
         if publication["status"] == "open":
             row = github.call(f'repos/{publication["upstream"]}/pulls/{publication["number"]}')
             if row["state"] == "open":
-                raise Blocked("Another Factorymaxxed PR is still open")
+                if publication["upstream"] == upstream:
+                    raise Blocked("Another Factorymaxxed PR is still open on this repository")
+                still_open += 1
+                continue
             publication["status"] = "merged" if row["merged"] else "closed_unmerged"
+            publication["closed_at"] = row["closed_at"]
             save_json(statefile, state)
+    if still_open >= limits["max_open_prs"]:
+        raise Blocked("Another Factorymaxxed PR is still open")
 
     def record(row):
         url = check_pr(row, plan)
@@ -203,7 +319,8 @@ def publish(plan, repo, directory, github):
             "merged" if row["merged_at"] else "closed_unmerged"
         )
         state[case] = {"status": status, "url": url, "upstream": upstream,
-                       "number": row["number"], "head_sha": plan["head_sha"]}
+                       "number": row["number"], "head_sha": plan["head_sha"], "agent": plan["agent"],
+                       "created_at": row["created_at"], "closed_at": row["closed_at"]}
         save_json(statefile, state)
         return state[case]
 
@@ -225,6 +342,8 @@ def publish(plan, repo, directory, github):
         raise Blocked("Issue is closed, assigned, or is a pull request")
     if github.ref(upstream, plan["base"]) != plan["base_sha"]:
         raise Blocked("Upstream moved; update the patch and repeat verification")
+    if not row:
+        check_new_pr(github, plan, state, limits, now)
     remote = github.ref(fork, branch(plan), missing=True)
     if remote != plan["head_sha"]:
         if remote is not None and (not row or remote != row["head"]["sha"]):
@@ -240,7 +359,8 @@ def publish(plan, repo, directory, github):
         if not updated:
             raise Blocked("Could not confirm the updated PR")
         return record(updated)
-    state[case] = {"status": "pending", "upstream": upstream, "head_sha": plan["head_sha"]}
+    state[case] = {"status": "pending", "upstream": upstream, "head_sha": plan["head_sha"],
+                   "agent": plan["agent"], "created_at": now.isoformat()}
     save_json(statefile, state)
     try:
         return record(github.create(plan))
@@ -257,6 +377,9 @@ def main():
     parser.add_argument("--ledger", default=STATE_DIR / "events.jsonl", type=Path)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("status", help="Read private publication state")
+    policy = commands.add_parser("policy", help="Print the contribution-rules fingerprint for an allowlist entry")
+    policy.add_argument("sha")
+    policy.add_argument("--repo", type=Path, required=True)
     for name in ("verify", "publish"):
         command = commands.add_parser(name)
         command.add_argument("plan", type=Path)
@@ -269,6 +392,8 @@ def main():
         with locked_state(args.state_dir) as directory:
             if args.command == "status":
                 result = read_json(directory / "publications.json", {})
+            elif args.command == "policy":
+                result = {"policy": policy_fingerprint(args.repo, args.sha)}
             else:
                 plan = validate_plan(json.loads(args.plan.read_text()))
                 if args.command == "verify":

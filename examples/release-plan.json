@@ -12,9 +12,5 @@
   "title": "Fix arithmetic for negative operands",
   "summary": "Use the same arithmetic for negative and positive operands.",
   "verification_summary": "Checked mixed-sign arithmetic and ran the regression suite.",
-  "approvals": {
-    "policy_reviewed": false,
-    "no_duplicate": false,
-    "outgoing_content_reviewed": false
-  }
+  "agent": "codex"
 }

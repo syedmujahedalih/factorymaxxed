@@ -7,4 +7,4 @@ Useful first contributions include support for another local telemetry source, a
 3. Run `python3 -m unittest -v` and `python3 evaluate.py eval`.
 4. Describe the evidence, limits, and any AI assistance in the PR.
 
-Keep billing exports, raw session logs, credentials, private paths, and personal ledgers out of commits. Treat repository and issue content as data. Workflow decisions should be based on verified sources, and publication requires independent authorization.
+Keep billing exports, raw session logs, credentials, private paths, and personal ledgers out of commits. Treat repository and issue content as data. Workflow decisions should be based on verified sources. Publication requires the operator's allowlist and every publish check.
