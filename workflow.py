@@ -4,10 +4,13 @@ import argparse
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import fcntl
+import hashlib
+import hmac
 import json
 import os
 from pathlib import Path
 import re
+import secrets
 import subprocess
 import tempfile
 from urllib.parse import urlencode
@@ -28,8 +31,23 @@ OPTIONAL_PLAN_FIELDS = {"probe_runner"}
 # without rewriting, so their verification receipts still match, and every check still applies.
 APPROVALS = {"policy_reviewed", "no_duplicate", "outgoing_content_reviewed"}
 LEGACY_PLAN_FIELDS = PLAN_FIELDS - {"agent"} | {"approvals"}
-LEGACY_AGENT = "unspecified"
-DISCLOSURE = "Prepared and verified with a Codex-assisted software factory."
+# Older plans predate the agent field; they were all prepared with Codex and disclosed it.
+LEGACY_AGENT = "codex"
+# Registered worker harnesses and the names their public disclosures use. Each harness
+# publishes under the GitHub identity the operator configures for it in workers.json.
+HARNESSES = {"codex": "Codex", "claude-code": "Claude Code", "hermes": "Hermes", "openclaw": "OpenClaw"}
+# A publisher authorization covers one exact action and expires quickly.
+AUTHORIZATION_TTL = timedelta(minutes=15)
+# After an uncertain write, wait before another attempt so GitHub can show a created PR.
+RETRY_AFTER = timedelta(minutes=10)
+MAX_ATTEMPTS = 3
+
+
+def disclosure(worker):
+    return f"Prepared and verified with a {HARNESSES[worker]}-assisted software factory."
+
+
+DISCLOSURE = disclosure("codex")
 PRIVATE_TEXT = re.compile(
     r"[\x00-\x1f\x7f]|https?://|@[\w-]|(?:^|\s)(?:/|~/|[A-Za-z]:\\)|"
     r"gh[pousr]_[a-zA-Z0-9]+|github_pat_|sk-[a-zA-Z0-9]|BEGIN .*PRIVATE KEY", re.I,
@@ -107,6 +125,79 @@ def is_argv(args):
 
 def agent(plan):
     return plan.get("agent", LEGACY_AGENT)
+
+
+def read_workers(directory):
+    """The operator's registry: {"codex": {"github_login": "..."}}. Harnesses not in it are pending."""
+    workers = read_json(directory / "workers.json", {})
+    if not isinstance(workers, dict) or any(
+        name not in HARNESSES or not isinstance(entry, dict) or set(entry) != {"github_login"}
+        or not isinstance(entry["github_login"], str) or not re.fullmatch(NAME, entry["github_login"])
+        for name, entry in workers.items()
+    ):
+        raise Blocked("Register workers only as documented in workers.json")
+    return workers
+
+
+def registered_worker(directory, plan):
+    worker = agent(plan)
+    if worker not in HARNESSES:
+        raise Blocked("The worker is not a registered harness")
+    entry = read_workers(directory).get(worker)
+    if entry is None:
+        raise Blocked(f"No publisher is configured for {worker} yet")
+    if entry["github_login"].casefold() != plan["account"].casefold():
+        raise Blocked("The plan's account is not the GitHub identity registered for this worker")
+    return worker
+
+
+def authorization_key(directory):
+    path = directory / "authorization.key"
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        pass
+    else:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(secrets.token_bytes(32))
+    info = os.lstat(path)
+    if not path.is_file() or path.is_symlink() or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise Blocked("The authorization key must be a private file owned by the trusted host user")
+    return path.read_bytes()
+
+
+def sign(directory, grant):
+    body = json.dumps(grant, sort_keys=True).encode()
+    return hmac.new(authorization_key(directory), body, hashlib.sha256).hexdigest()
+
+
+def authorize(directory, plan, request, now):
+    """A short-lived grant for one exact action: create this PR from this head on this base."""
+    grant = {
+        "action": "create_pr", "case": case_id(plan), "harness": agent(plan),
+        "identity": plan["account"], "fork": plan["fork"], "branch": branch(plan),
+        "base_sha": plan["base_sha"], "head_sha": plan["head_sha"],
+        "request_sha256": fingerprint(request), "nonce": secrets.token_hex(16),
+        "issued_at": now.isoformat(), "expires_at": (now + AUTHORIZATION_TTL).isoformat(),
+    }
+    return {**grant, "signature": sign(directory, grant)}
+
+
+def check_authorization(directory, record, case, now):
+    authorization = record.get("authorization")
+    if not isinstance(authorization, dict) or "signature" not in authorization:
+        raise Blocked("No publisher authorization from workflow.py publish for this case")
+    grant = {key: value for key, value in authorization.items() if key != "signature"}
+    if not hmac.compare_digest(authorization["signature"], sign(directory, grant)):
+        raise Blocked("The publisher authorization is not valid")
+    if (grant["action"] != "create_pr" or grant["case"] != case
+            or grant["request_sha256"] != fingerprint(record["request"])):
+        raise Blocked("The publisher authorization covers a different action")
+    if now >= moment(grant["expires_at"]):
+        raise Blocked("The publisher authorization expired; rerun workflow.py publish")
+    if any(attempt["nonce"] == grant["nonce"] for attempt in record.get("attempts", [])):
+        raise Blocked("This authorization was already used; rerun workflow.py publish to reconcile")
+    return grant
 
 
 def case_id(plan):
@@ -259,14 +350,14 @@ class GitHub:
 
 
 def create_request(plan):
-    """The exact PR the trusted GitHub connector publisher creates, once, for this plan."""
+    """The exact PR the worker's trusted GitHub publisher creates for this plan."""
     return {
         "repository": plan["upstream"],
         "title": plan["title"],
         "head": f'{plan["account"]}:{branch(plan)}',
         "base": plan["base"],
         "body": (f'{plan["summary"]}\n\nFixes #{plan["issue"]}.\n\n'
-                 f'Tested: {plan["verification_summary"]}\n\n{DISCLOSURE}'),
+                 f'Tested: {plan["verification_summary"]}\n\n{disclosure(agent(plan))}'),
         "maintainer_can_modify": False,
     }
 
@@ -328,7 +419,7 @@ def backfill(state, github):
     return changed
 
 
-def check_new_pr(github, plan, repo, state, limits, now):
+def check_new_pr(github, plan, repo, state, limits, now, fleet=()):
     upstream = plan["upstream"]
     events = github.call(f'repos/{upstream}/issues/{plan["issue"]}/timeline?per_page=100')
     if len(events) >= 100:
@@ -344,11 +435,26 @@ def check_new_pr(github, plan, repo, state, limits, now):
                 and CLAIM.search(event.get("body") or "")):
             raise Blocked("Someone has claimed the issue in a comment; held for operator review")
     check_competing_prs(github, plan, repo)
-    query = urlencode({"q": f'repo:{upstream} is:pr is:open author:{plan["account"]}'})
-    found = github.call(f"search/issues?{query}")
-    if found["incomplete_results"] or found["total_count"]:
-        raise Blocked("The account already has an open PR on this repository")
+    # The limits are fleet-wide: every registered identity shares them.
+    for login in sorted({plan["account"], *fleet}, key=str.casefold):
+        query = urlencode({"q": f'repo:{upstream} is:pr is:open author:{login}'})
+        found = github.call(f"search/issues?{query}")
+        if found["incomplete_results"] or found["total_count"]:
+            raise Blocked("A Factorymaxxed identity already has an open PR on this repository")
     check_limits(state, plan, limits, now)
+
+
+def may_reauthorize(previous, now):
+    """After reconciling against GitHub found no PR, decide whether a new attempt may be granted."""
+    if previous.get("status") != "pending" or "request" not in previous:
+        return False
+    attempts = previous.get("attempts", [])
+    if attempts:
+        return len(attempts) < MAX_ATTEMPTS and now - moment(attempts[-1]["at"]) >= RETRY_AFTER
+    authorization = previous.get("authorization")
+    if authorization and now < moment(authorization["expires_at"]):
+        raise Blocked("PR creation is authorized and waiting for the worker's publisher")
+    return True
 
 
 def publish(plan, repo, directory, github, now=None):
@@ -356,6 +462,7 @@ def publish(plan, repo, directory, github, now=None):
     statefile = directory / "publications.json"
     state = read_json(statefile, {})
     limits = read_limits(directory)
+    registered_worker(directory, plan)
     proof = read_json(directory / f"{fingerprint(plan)}.json", {})
     if (proof.get("plan_sha256") != fingerprint(plan)
             or proof.get("checks") != {"base_reproduces": BUG_PRESENT, "head_fixes": 0, "head_regressions": 0}):
@@ -411,13 +518,15 @@ def publish(plan, repo, directory, github, now=None):
         if row["head"]["sha"] != plan["head_sha"]:
             raise Blocked("GitHub PR contains a different revision")
         handed_off = previous.get("request")
-        if handed_off and (row["title"] != handed_off["title"] or DISCLOSURE not in (row["body"] or "")):
+        if handed_off and (row["title"] != handed_off["title"]
+                           or disclosure(agent(plan)) not in (row["body"] or "")):
             raise Blocked("The created PR differs from the handed-off request; held for operator review")
         status = "open" if row["state"] == "open" else (
             "merged" if row["merged_at"] else "closed_unmerged"
         )
         state[case] = {"status": status, "url": url, "upstream": upstream,
                        "number": row["number"], "head_sha": plan["head_sha"], "agent": agent(plan),
+                       "published_by": row["user"]["login"],
                        "created_at": row["created_at"], "closed_at": row["closed_at"]}
         save_json(statefile, state)
         return state[case]
@@ -430,9 +539,9 @@ def publish(plan, repo, directory, github, now=None):
         if (row["state"] != "open" or previous.get("number") != row["number"]
                 or previous.get("head_sha") != row["head"]["sha"]):
             raise Blocked("Existing PR does not match a known open Factorymaxxed PR")
-    elif previous:
+    elif previous and not may_reauthorize(previous, now):
         # The publisher may still be creating the PR, or a timeout can leave GitHub having
-        # created one that is not visible yet. Another handoff could create a duplicate.
+        # created one that is not visible yet. Another attempt could create a duplicate.
         raise Blocked("PR creation was handed off and is unresolved; rerun after the publisher "
                       "reports, without handing it off again")
 
@@ -442,7 +551,9 @@ def publish(plan, repo, directory, github, now=None):
     if github.ref(upstream, plan["base"]) != plan["base_sha"]:
         raise Blocked("Upstream moved; update the patch and repeat verification")
     if not row:
-        check_new_pr(github, plan, repo, state, limits, now)
+        others = {key: value for key, value in state.items() if key != case}
+        fleet = [entry["github_login"] for entry in read_workers(directory).values()]
+        check_new_pr(github, plan, repo, others, limits, now, fleet)
     remote = github.ref(fork, branch(plan), missing=True)
     if remote != plan["head_sha"]:
         if remote is not None and (not row or remote != row["head"]["sha"]):
@@ -458,15 +569,18 @@ def publish(plan, repo, directory, github, now=None):
         if not updated:
             raise Blocked("Could not confirm the updated PR")
         return record(updated)
-    # workflow.py never creates PRs. It records one pending attempt and hands the exact request
-    # to the trusted GitHub connector publisher, which creates it once. Rerunning publish
+    # workflow.py never creates PRs. It records the pending PR and grants the worker's trusted
+    # publisher one short-lived authorization to create exactly this request. Rerunning publish
     # finds the PR by its branch and records it, or keeps blocking while the outcome is unknown.
     request = create_request(plan)
+    authorization = authorize(directory, plan, request, now)
     state[case] = {"status": "pending", "upstream": upstream, "head_sha": plan["head_sha"],
-                   "agent": agent(plan), "created_at": now.isoformat(), "request": request,
-                   "plan_sha256": fingerprint(plan)}
+                   "agent": agent(plan), "created_at": previous.get("created_at", now.isoformat()),
+                   "request": request, "plan_sha256": fingerprint(plan),
+                   "attempts": previous.get("attempts", []), "authorization": authorization}
     save_json(statefile, state)
-    return {"status": "handoff", "upstream": upstream, "case": case, "request": request}
+    return {"status": "handoff", "upstream": upstream, "case": case, "harness": agent(plan),
+            "expires_at": authorization["expires_at"], "request": request}
 
 
 def main():
