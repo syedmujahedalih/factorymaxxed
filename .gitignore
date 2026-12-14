@@ -5,3 +5,5 @@ __pycache__/
 events.jsonl
 reports/
 verified-pr-evidence.json
+*.sqlite3
+*.sqlite3-*

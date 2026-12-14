@@ -32,6 +32,19 @@ The report includes stage totals, shared overhead, elapsed time, CI observations
 
 Use `mark --variant NAME` to compare approaches in the same ledger. The report groups them under `variants`. See the [Graphify trial](docs/graphify-trial.md) for a paired code-navigation experiment.
 
+## Queue work for runners
+
+`workqueue.py` is a private SQLite queue that hands one case at a time to a runner. Enqueue a stable case ID pinned to a full commit SHA, claim the oldest queued job under a lease, and finish it with that lease.
+
+```sh
+python3 workqueue.py enqueue 'owner/repo#123' 0123456789abcdef0123456789abcdef01234567
+python3 workqueue.py claim --owner runner-1 --seconds 3600
+WORKQUEUE_LEASE_TOKEN=<token from claim> python3 workqueue.py finish <lease> succeeded --result 'receipt id'
+python3 workqueue.py list
+```
+
+A claim is atomic, so two runners never hold the same job. A lease that passes its expiry goes back to the queue on the next claim. Only the job's current, unexpired lease can `renew` or `finish` it, so a runner whose lease lapsed cannot overwrite the result of the runner that reclaimed the case. A case keeps one pinned commit until its job is finished. The token is a secret, so pass it in `WORKQUEUE_LEASE_TOKEN` rather than on the command line. The database stays outside the repo in `$XDG_STATE_HOME/software-factory-harness/queue.sqlite3`, falling back to `~/.local/state`, and `--db` refuses a path inside the checkout.
+
 ## Evaluate a workflow
 
 The release gate checks documented evidence about scope, duplication, before-and-after results, the tested revision, isolation, and disclosure. It trusts the caller's evidence. Keep the gate separate from authorization to publish.
