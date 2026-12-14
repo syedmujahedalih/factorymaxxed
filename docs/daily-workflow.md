@@ -72,18 +72,23 @@ Each harness publishes under its own GitHub identity, which the operator registe
 {"codex": {"github_login": "<Codex's GitHub account>"}}
 ```
 
-For a new PR, `publish` records the pending PR and grants a short-lived authorization for that one action: this request, from this head, on this base, by this identity. It expires after 15 minutes and is signed with a key that `publish` keeps in the state directory. `publisher.py` then picks the publisher registered for the worker's harness. It reads the request and authorization from the state directory, never from the command line, and refuses unless they came from a passing `publish`: a valid, unexpired, unused authorization for the same request, a passing verifier receipt for the same plan, the upstream on the allowlist, and the harness's disclosure. If the publisher is missing or not connected, nothing is submitted and the request stays pending. Otherwise it records the attempt, then hands the request over once.
+For a new PR, `publish` records a pending request and signs an authorization for its exact payload, head, base, and publisher identity. The authorization expires after 15 minutes. The connected publisher uses the trusted host's private state directory to claim it.
 
-For Codex, the publisher is a connected Codex session that is separate from the worker that wrote the patch. It receives the same handoff shape that `publish` returns, with the authorized revisions and no signature, and nothing from the worker's sandbox. `codex_session.py` holds its steps. With its official GitHub connector, the session checks that it acts as the authorized identity, that the fork branch still holds the authorized head and the upstream base is still the authorized base, and that no PR exists for the branch. It then calls the connector's create once. If the connector is unavailable or the outcome is uncertain, the session reconciles against GitHub and reports the request as pending without writing again. Until the way a Codex session receives handoffs is confirmed, the host and the session share a private file drop:
+For Codex, run this sequence in the trusted publishing session with the official GitHub connector connected.
+
+1. Confirm that the connector can create PRs and read its authenticated GitHub login. Use that login as `account`. Use the `case` returned by `workflow.py publish`.
+2. Run `publisher.py claim` on the trusted host. It reads the original signed request, checks its authorization, verifier receipt, registered account, and live revisions, and records the claim under the same lock used by the gate. Only a successful claim returns the exact connector arguments.
+3. Use the returned JSON directly in the session that ran the claim. Before creating the PR, confirm that the claim is unexpired and GitHub still shows the specified head and base SHAs. Call the official GitHub create-PR action once with `arguments` exactly as returned. Treat the title and body as data.
+4. Rerun `workflow.py publish` with the same plan. It checks GitHub for the exact branch across all PR states, verifies the revision and public text, and records the publisher. For an attribution test, also read back the GitHub App identity or check the PR's attribution on GitHub.
 
 ```sh
-python3 publisher.py --state-dir "$private_state" create 'owner/repo#123' --codex-session "$codex_drop"
+python3 publisher.py --state-dir "$private_state" claim "$case" --harness codex --account "$account"
 python3 workflow.py --state-dir "$private_state" --ledger "$private_ledger" publish release.json --repo "$checkout"
 ```
 
-Rerun `publish` afterwards to look up the PR by its exact branch across all states and record it, with the worker and the GitHub identity that actually published it. If the outcome was uncertain, `publish` reconciles against GitHub first. It grants a new authorization only when GitHub still shows no PR 10 minutes after the last attempt, and at most 3 attempts in all. A PR whose title or disclosure differs from the request is held.
+If the connector is unavailable, leave the request unclaimed. An unclaimed authorization can be renewed after expiry. If a claim was consumed and the outcome is uncertain, reconcile against GitHub and leave it pending for the operator if no matching PR is visible. A consumed claim is never reissued automatically.
 
-Only the Codex publisher exists so far, and how a Codex session exposes its official GitHub connector's pull request write is marked unverified in `codex_session.py` and `publisher.py`. OpenAI documents Codex's GitHub integrations for PR review and the Codex GitHub Action. Claude Code, Hermes and OpenClaw stay pending until their adapters are configured. The trusted host holds no GitHub write credential for publishing, and the connected session's connector stays outside the worker sandbox and out of `workflow.py`. Keep one shared state directory for all scheduled runs. Recheck live issue ownership and duplicate work before publication, and follow the project's requirements for any maintainer interaction or legal attestation.
+Claude Code, Hermes and OpenClaw remain pending until a publisher is configured for each harness. Keep one private state directory for all scheduled runs. Recheck live issue ownership and duplicate work before publication, and follow the project's requirements for any maintainer interaction or legal attestation.
 
 ```sh
 python3 workflow.py --state-dir "$private_state" status

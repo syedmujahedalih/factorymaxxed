@@ -38,9 +38,6 @@ LEGACY_AGENT = "codex"
 HARNESSES = {"codex": "Codex", "claude-code": "Claude Code", "hermes": "Hermes", "openclaw": "OpenClaw"}
 # A publisher authorization covers one exact action and expires quickly.
 AUTHORIZATION_TTL = timedelta(minutes=15)
-# After an uncertain write, wait before another attempt so GitHub can show a created PR.
-RETRY_AFTER = timedelta(minutes=10)
-MAX_ATTEMPTS = 3
 
 
 def disclosure(worker):
@@ -445,12 +442,9 @@ def check_new_pr(github, plan, repo, state, limits, now, fleet=()):
 
 
 def may_reauthorize(previous, now):
-    """After reconciling against GitHub found no PR, decide whether a new attempt may be granted."""
-    if previous.get("status") != "pending" or "request" not in previous:
+    """Only renew an authorization that expired before any publisher claimed it."""
+    if previous.get("status") != "pending" or "request" not in previous or previous.get("attempts"):
         return False
-    attempts = previous.get("attempts", [])
-    if attempts:
-        return len(attempts) < MAX_ATTEMPTS and now - moment(attempts[-1]["at"]) >= RETRY_AFTER
     authorization = previous.get("authorization")
     if authorization and now < moment(authorization["expires_at"]):
         raise Blocked("PR creation is authorized and waiting for the worker's publisher")
@@ -518,8 +512,7 @@ def publish(plan, repo, directory, github, now=None):
         if row["head"]["sha"] != plan["head_sha"]:
             raise Blocked("GitHub PR contains a different revision")
         handed_off = previous.get("request")
-        if handed_off and (row["title"] != handed_off["title"]
-                           or disclosure(agent(plan)) not in (row["body"] or "")):
+        if handed_off and (row["title"] != handed_off["title"] or row["body"] != handed_off["body"]):
             raise Blocked("The created PR differs from the handed-off request; held for operator review")
         status = "open" if row["state"] == "open" else (
             "merged" if row["merged_at"] else "closed_unmerged"
@@ -540,10 +533,8 @@ def publish(plan, repo, directory, github, now=None):
                 or previous.get("head_sha") != row["head"]["sha"]):
             raise Blocked("Existing PR does not match a known open Factorymaxxed PR")
     elif previous and not may_reauthorize(previous, now):
-        # The publisher may still be creating the PR, or a timeout can leave GitHub having
-        # created one that is not visible yet. Another attempt could create a duplicate.
-        raise Blocked("PR creation was handed off and is unresolved; rerun after the publisher "
-                      "reports, without handing it off again")
+        # A publisher may have made a write that is not visible yet.
+        raise Blocked("PR creation was handed off and is unresolved; reconcile against GitHub")
 
     issue = github.call(f'repos/{upstream}/issues/{plan["issue"]}')
     if issue["state"] != "open" or "pull_request" in issue or (issue["assignees"] and not row):
