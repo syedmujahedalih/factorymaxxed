@@ -1,14 +1,16 @@
-"""Create an authorized PR exactly once, through the worker harness's own GitHub publisher.
+"""Hand an authorized PR to the publisher registered for the worker's harness, exactly once.
 
 `workflow.py publish` is the one shared gate. It runs every check, pushes the branch,
-records the pending PR and grants a short-lived authorization for that one exact action.
-This runner, on the trusted host, picks the publisher adapter registered for the worker's
-harness, checks the authorization, rechecks the verified head and base on GitHub, records
-the attempt and then makes the single write. Rerun `workflow.py publish` afterwards to
-reconcile the PR by its branch and record who published it.
+records the pending PR and grants a short-lived, signed authorization for that one exact
+action. This runner, on the trusted host, checks that authorization, records the attempt and
+then hands the request to the harness's publisher. For Codex that is a connected Codex
+session, separate from the worker that wrote the patch: it rechecks the authorized revisions,
+calls its official GitHub connector once and reconciles the result (see `codex_session.py`).
+Rerun `workflow.py publish` afterwards to reconcile the PR by its branch and record who
+published it.
 
-Write credentials stay on the trusted host, in the environment or a private file, and
-never reach the worker sandbox. They are never printed, logged or stored.
+No GitHub write credential is read, held or passed here. The connected session holds its own
+connector, outside the worker sandbox.
 """
 
 import argparse
@@ -16,10 +18,7 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
-import stat
-from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode
-from urllib.request import Request, urlopen
+import time
 
 from tracker import STATE_DIR
 from verification import BUG_PRESENT, Blocked
@@ -29,101 +28,101 @@ from workflow import (
 )
 
 
-API = "https://api.github.com"
 REQUEST_FIELDS = {"repository", "title", "head", "base", "body", "maintainer_can_modify"}
+GRANT_FIELDS = ("case", "identity", "fork", "branch", "base_sha", "head_sha", "nonce", "expires_at")
+HANDOFF_FIELDS = {"status", "upstream", "case", "request", "authorization"}
 PASSING = {"base_reproduces": BUG_PRESENT, "head_fixes": 0, "head_regressions": 0}
+UNCERTAIN = "The outcome is uncertain; the request stays pending until workflow.py publish reconciles it"
 
 
-def read_token(variable, path=None):
-    if path is None:
-        token = os.environ.get(variable, "")
-    else:
-        try:
-            info = os.lstat(path)
-        except OSError:
-            raise Blocked("The token file is missing") from None
-        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
-                or info.st_mode & 0o077):
-            raise Blocked("The token file must be a regular file owned by this user with mode 0600")
-        token = Path(path).read_text(encoding="utf-8")
-    token = token.strip()
-    if not token or any(character.isspace() for character in token):
-        raise Blocked(f"Set {variable} or pass a private --token-file")
-    return token
+def session_handoff(case, request, grant):
+    """The handoff shape `workflow.py publish` returns, plus the revisions the session must recheck.
+
+    It carries only what the gate produced and signed. Nothing comes from the worker's sandbox,
+    plan or session, and the signature and the worker's harness are left out.
+    """
+    upstream = request["repository"]
+    return {"status": "handoff", "upstream": upstream, "case": case, "request": dict(request),
+            "authorization": {key: grant[key] for key in GRANT_FIELDS}}
 
 
-class Rest:
-    """Holds one credential. Errors carry the status code, never headers or bodies."""
-
-    def __init__(self, token, opener=urlopen):
-        self._token = token
-        self._open = opener
-
-    def __repr__(self):
-        return f"{type(self).__name__}(token=<hidden>)"
-
-    def call(self, method, path, payload=None):
-        data = None if payload is None else json.dumps(payload).encode()
-        request = Request(f"{API}/{path}", data=data, method=method, headers={
-            "Accept": "application/vnd.github+json",
-            "Authorization": f"Bearer {self._token}",
-            "X-GitHub-Api-Version": "2022-11-28",
-            "User-Agent": "factorymaxxed-publisher",
-            **({"Content-Type": "application/json"} if data is not None else {}),
-        })
-        try:
-            with self._open(request, timeout=30) as response:
-                return json.loads(response.read().decode())
-        except HTTPError as error:
-            raise Blocked(f"GitHub returned HTTP {error.code}") from None
-        except (URLError, TimeoutError, OSError):
-            raise Blocked("GitHub could not be reached; the outcome is unknown") from None
-
-
-class Publisher(Rest):
-    """The interface every harness adapter implements: one identity, read calls and one create."""
+class Publisher:
+    """The interface every harness adapter implements."""
 
     harness = None
-    token_variable = None
-    # True only once the harness's official GitHub integration is confirmed to accept a gated,
-    # attributable write. Until then the adapter uses the GitHub REST API with the credential
-    # of the identity the operator registered for the harness.
+    route = None
+    # True only once the harness's official GitHub route is confirmed to accept a gated,
+    # attributable write end to end.
     official_route_verified = False
 
-    def login(self):
-        return self.call("GET", "user")["login"]
+    def available(self):
+        raise NotImplementedError
 
-    def ref(self, repository, name):
-        try:
-            return self.call("GET", f"repos/{repository}/git/ref/heads/{name}")["object"]["sha"]
-        except Blocked as error:
-            if str(error) == "GitHub returned HTTP 404":
-                return None
-            raise
-
-    def find_pull(self, repository, head):
-        query = urlencode({"state": "all", "head": head, "per_page": 2})
-        return self.call("GET", f"repos/{repository}/pulls?{query}")
-
-    def create_pull(self, repository, payload):
-        return self.call("POST", f"repos/{repository}/pulls", payload)
+    def submit(self, handoff):
+        """Deliver one handoff and return the publisher's result. Raise if the outcome is unknown."""
+        raise NotImplementedError
 
 
-class CodexPublisher(Publisher):
-    """Codex's adapter.
+class CodexSessionPublisher(Publisher):
+    """Codex's adapter: hand the request to a connected Codex session.
 
-    UNVERIFIED: OpenAI's documented Codex GitHub integrations are PR review and the Codex
-    GitHub Action, and neither documents creating a given PR on request or how such a write
-    is attributed. Until that is confirmed, or a dedicated GitHub App fills the gap, this
-    adapter creates the PR with the REST API as the GitHub identity registered for Codex.
+    The session, not this host, holds the official GitHub connector. It is a separate session
+    from the worker that wrote the patch, and it receives only the signed gate's handoff.
+
+    UNVERIFIED: how a connected Codex session receives a handoff and exposes its official
+    GitHub connector's pull request write has not been confirmed against OpenAI's documentation,
+    which describes Codex's GitHub integrations for PR review and the Codex GitHub Action. The
+    `link` is the transport to that session; `DirectoryLink` is a stand-in until it is confirmed.
     """
 
     harness = "codex"
-    token_variable = "FACTORYMAXXED_CODEX_GITHUB_TOKEN"
+    route = "codex-session"
+
+    def __init__(self, link):
+        self._link = link
+
+    def available(self):
+        return self._link.connected()
+
+    def submit(self, handoff):
+        return self._link.send(handoff)
+
+
+class DirectoryLink:
+    """A file drop shared with a connected session: handoffs out, results back.
+
+    The session marks itself connected by touching `connected` in the drop at least every
+    `fresh` seconds. A handoff with no result within `wait` seconds has an unknown outcome.
+    """
+
+    def __init__(self, path, wait=120, fresh=120, clock=time.time, sleep=time.sleep):
+        self.path, self.wait, self.fresh, self.clock, self.sleep = Path(path), wait, fresh, clock, sleep
+
+    def connected(self):
+        try:
+            return self.clock() - (self.path / "connected").stat().st_mtime <= self.fresh
+        except OSError:
+            return False
+
+    def send(self, handoff):
+        nonce = handoff["authorization"]["nonce"]
+        outbox, inbox = self.path / "handoffs", self.path / "results"
+        outbox.mkdir(mode=0o700, exist_ok=True)
+        descriptor = os.open(outbox / f"{nonce}.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            json.dump(handoff, stream)
+        deadline = self.clock() + self.wait
+        while True:
+            result = inbox / f"{nonce}.json"
+            if result.exists():
+                return json.loads(result.read_text(encoding="utf-8"))
+            if self.clock() >= deadline:
+                raise TimeoutError("No result from the connected session")
+            self.sleep(2)
 
 
 # Claude Code, Hermes and OpenClaw stay pending until their adapters are configured.
-ADAPTERS = {adapter.harness: adapter for adapter in (CodexPublisher,)}
+ADAPTERS = {adapter.harness: adapter for adapter in (CodexSessionPublisher,)}
 
 
 def pending_handoff(directory, case, now):
@@ -154,6 +153,23 @@ def pending_handoff(directory, case, now):
     return state, record, request, grant
 
 
+def settle(result, grant):
+    """Read the publisher's result. Anything but a confirmed PR leaves the request pending."""
+    if not isinstance(result, dict) or result.get("status") not in {"created", "exists", "pending", "refused"}:
+        return {"status": "pending", "reason": UNCERTAIN}
+    if result["status"] in {"pending", "refused"}:
+        reason = result.get("reason")
+        return {"status": result["status"],
+                "reason": reason if isinstance(reason, str) and reason else UNCERTAIN}
+    number, login = result.get("number"), result.get("published_by")
+    if type(number) is not int or number < 1 or not isinstance(login, str) or not login:
+        return {"status": "pending", "reason": UNCERTAIN}
+    if login.casefold() != grant["identity"].casefold():
+        return {"status": "pending", "reason": "The PR was published by a different identity than the "
+                "one authorized; held for operator review"}
+    return {"status": result["status"], "number": number, "published_by": login}
+
+
 def create(directory, case, adapters, now=None):
     now = now or datetime.now(timezone.utc)
     statefile = directory / "publications.json"
@@ -165,61 +181,48 @@ def create(directory, case, adapters, now=None):
     publisher = adapters.get(harness)
     if publisher is None:
         raise Blocked(f"The {harness} publisher is unavailable; nothing was submitted")
-    if publisher.login().casefold() != grant["identity"].casefold():
-        raise Blocked("The publisher is signed in as a different identity than the one registered")
-    # Recheck the exact commits that passed verification before writing anything.
-    if publisher.ref(grant["fork"], grant["branch"]) != grant["head_sha"]:
-        raise Blocked("The fork branch no longer holds the verified head; rerun workflow.py publish")
-    if publisher.ref(request["repository"], request["base"]) != grant["base_sha"]:
-        raise Blocked("The upstream base moved since verification; update the patch and verify again")
-    if publisher.find_pull(request["repository"], request["head"]):
-        raise Blocked("A PR already exists for this branch; rerun workflow.py publish to reconcile it")
-    # Record the attempt before the write, so a crash or timeout can never lead to a blind retry.
+    if not publisher.available():
+        raise Blocked(f"The {harness} publisher is not connected; nothing was submitted and the "
+                      "request stays pending")
+    # Record the attempt before handing off: from here on a write may happen, so a retry must
+    # reconcile against GitHub first.
     attempt = {"nonce": grant["nonce"], "at": now.isoformat(), "harness": harness,
-               "identity": grant["identity"]}
+               "identity": grant["identity"], "route": publisher.route}
     record.setdefault("attempts", []).append(attempt)
     save_json(statefile, state)
-    payload = {key: request[key] for key in ("title", "head", "base", "body", "maintainer_can_modify")}
-    row = publisher.create_pull(request["repository"], payload)
-    number = row.get("number") if isinstance(row, dict) else None
-    if type(number) is not int or number < 1:
-        raise Blocked("GitHub's reply did not confirm the PR; rerun workflow.py publish to reconcile it")
-    attempt["number"] = number
-    attempt["published_by"] = (row.get("user") or {}).get("login")
+    try:
+        result = settle(publisher.submit(session_handoff(case, request, grant)), grant)
+    except Exception:
+        result = {"status": "pending", "reason": UNCERTAIN}
+    attempt["result"] = result["status"]
+    if "number" in result:
+        attempt["number"], attempt["published_by"] = result["number"], result["published_by"]
     save_json(statefile, state)
-    return {"status": "created", "case": case, "number": number, "harness": harness,
-            "published_by": attempt["published_by"],
-            "url": f'https://github.com/{request["repository"]}/pull/{number}',
-            "next": "Rerun workflow.py publish with the same plan to record the PR"}
+    output = {"case": case, "harness": harness, **result}
+    if "number" in result:
+        output["url"] = f'https://github.com/{request["repository"]}/pull/{result["number"]}'
+    output["next"] = "Rerun workflow.py publish with the same plan to reconcile and record the PR"
+    return output
 
 
-def configured_adapters(directory, token_files=None):
-    """Build an adapter for each registered harness that has one and a credential on this host."""
-    adapters = {}
-    for harness in read_workers(directory):
-        adapter = ADAPTERS.get(harness)
-        if adapter is None:
-            continue
-        try:
-            adapters[harness] = adapter(read_token(adapter.token_variable, (token_files or {}).get(harness)))
-        except Blocked:
-            continue
-    return adapters
+def configured_adapters(links):
+    """Build an adapter for each harness that has one and a link to its publisher on this host."""
+    return {harness: ADAPTERS[harness](link) for harness, link in links.items() if harness in ADAPTERS}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--state-dir", default=STATE_DIR / "workflow", type=Path)
     commands = parser.add_subparsers(dest="command", required=True)
-    command = commands.add_parser("create", help="Create the PR that workflow.py publish authorized")
+    command = commands.add_parser("create", help="Hand the PR that workflow.py publish authorized to its publisher")
     command.add_argument("case", help="The case from the handoff, for example owner/repo#123")
-    command.add_argument("--token-file", type=Path, help="A 0600 file holding the harness's credential")
+    command.add_argument("--codex-session", type=Path,
+                         help="The file drop shared with the connected Codex session")
     args = parser.parse_args()
     try:
+        links = {"codex": DirectoryLink(args.codex_session)} if args.codex_session else {}
         with locked_state(args.state_dir) as directory:
-            record = read_json(directory / "publications.json", {}).get(args.case) or {}
-            files = {record.get("agent"): args.token_file} if args.token_file else None
-            result = create(directory, args.case, configured_adapters(directory, files))
+            result = create(directory, args.case, configured_adapters(links))
         print(json.dumps(result, indent=2))
     except (ValueError, KeyError, OSError, TypeError) as exc:
         parser.exit(1, f"Blocked: {exc}\n")

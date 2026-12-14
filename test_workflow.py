@@ -12,8 +12,8 @@ from unittest import mock
 
 import json
 import stat
-from urllib.error import HTTPError, URLError
 
+import codex_session
 import publisher
 from verification import BUG_PRESENT, Blocked, fingerprint, git, verify
 from worker import brief, import_patch, parse_brief
@@ -112,51 +112,70 @@ class FakeGitHub(GitHub):
         self.remote_head = plan["head_sha"]
 
 
-TOKEN = "ghp_" + "t0" * 18
-
-
-class FakeRestServer:
-    """Answers a publisher adapter's REST calls from FakeGitHub's state. Nothing leaves the process."""
+class FakeConnector(codex_session.Connector):
+    """Stands in for Codex's official GitHub connector, answering from FakeGitHub's state."""
 
     def __init__(self, github, login=None):
         self.github = github
-        self.login = login or github.plan["account"]
+        self.who = login or github.plan["account"]
         self.calls = []
-        self.fail_post = None
+        self.down = False
+        self.fail_create = None
         self.create_before_failing = True
+        self.hide_after_failing = False
 
-    def __call__(self, request, timeout):
-        assert request.full_url.startswith("https://api.github.com/") and timeout == 30
-        method, path = request.get_method(), request.full_url[len("https://api.github.com/"):]
-        payload = json.loads(request.data) if request.data else None
-        self.calls.append((method, path, request.get_header("Authorization"), payload))
-        plan = self.github.plan
-        upstream, fork = plan["upstream"], plan["fork"]
-        if method == "GET" and path == "user":
-            body = {"login": self.login}
-        elif method == "GET" and path == f"repos/{fork}/git/ref/heads/{branch(plan)}":
-            if not self.github.remote_head:
-                raise HTTPError(request.full_url, 404, "Not Found", {}, io.BytesIO(b"{}"))
-            body = {"object": {"sha": self.github.remote_head}}
-        elif method == "GET" and path == f"repos/{upstream}/git/ref/heads/main":
-            body = {"object": {"sha": self.github.base_head or plan["base_sha"]}}
-        elif method == "GET" and path.startswith(f"repos/{upstream}/pulls?"):
-            body = [self.github.row] if self.github.row else []
-        elif method == "POST" and path == f"repos/{upstream}/pulls":
-            if self.fail_post and not self.create_before_failing:
-                raise self.fail_post
-            self.github.connector_create({**payload, "repository": upstream})
-            if self.fail_post:
-                self.github.hide_next_pull = True
-                raise self.fail_post
-            body = self.github.row
-        else:
-            raise AssertionError((method, path))
-        return io.BytesIO(json.dumps(body).encode())
+    def log(self, *call):
+        self.calls.append(call)
+        if self.down:
+            raise ConnectionError("connector unavailable")
+
+    def login(self):
+        self.log("login")
+        return self.who
+
+    def ref(self, repository, name):
+        self.log("ref", repository, name)
+        found = self.github.call(f"repos/{repository}/git/ref/heads/{name}")
+        return found["object"]["sha"] if found else None
+
+    def find_pulls(self, repository, head):
+        self.log("find", repository, head)
+        return self.github.call(f"repos/{repository}/pulls?state=all&head={head}")
+
+    def create_pull(self, repository, payload):
+        self.log("create", repository, payload)
+        if self.fail_create and not self.create_before_failing:
+            raise self.fail_create
+        self.github.connector_create({**payload, "repository": repository})
+        if self.fail_create:
+            self.github.hide_next_pull = self.hide_after_failing
+            raise self.fail_create
+        return self.github.row
+
+    def creates(self):
+        return [call for call in self.calls if call[0] == "create"]
 
 
-def codex(server, token=None):
-    return {"codex": publisher.CodexPublisher(token or TOKEN, opener=server)}
+class SessionLink:
+    """A connected Codex session in this process: it runs codex_session.publish on each handoff."""
+
+    def __init__(self, connector, connected=True, lost_reply=False):
+        self.connector, self.is_connected, self.lost_reply = connector, connected, lost_reply
+        self.handoffs = []
+
+    def connected(self):
+        return self.is_connected
+
+    def send(self, handoff):
+        self.handoffs.append(json.loads(json.dumps(handoff)))
+        result = codex_session.publish(handoff, self.connector)
+        if self.lost_reply:
+            raise TimeoutError("no reply")
+        return result
+
+
+def codex(connector, **options):
+    return {"codex": publisher.CodexSessionPublisher(SessionLink(connector, **options))}
 
 
 class WorkflowTest(unittest.TestCase):
@@ -522,10 +541,7 @@ class WorkflowTest(unittest.TestCase):
     def publisher_state(self):
         return read_json(self.state / "publications.json", {})["upstream/project#1"]
 
-    def posts(self, server):
-        return [call for call in server.calls if call[0] == "POST"]
-
-    def test_publisher_creates_the_authorized_pr_once_and_publish_reconciles(self):
+    def test_codex_session_creates_the_authorized_pr_once_and_publish_reconciles(self):
         self.record_verification()
         handoff = publish(self.plan, self.repo, self.state, self.github)
         self.assertEqual((handoff["case"], handoff["harness"]), ("upstream/project#1", "codex"))
@@ -534,43 +550,64 @@ class WorkflowTest(unittest.TestCase):
         grant = record["authorization"]
         self.assertEqual((grant["action"], grant["head_sha"], grant["base_sha"], grant["identity"]),
                          ("create_pr", self.plan["head_sha"], self.base, "worker"))
-        server = FakeRestServer(self.github)
-        result = publisher.create(self.state, handoff["case"], codex(server))
+        connector = FakeConnector(self.github)
+        adapters = codex(connector)
+        result = publisher.create(self.state, handoff["case"], adapters)
         self.assertEqual((result["status"], result["number"], result["published_by"]), ("created", 3, "worker"))
-        self.assertEqual([call[3] for call in self.posts(server)],
+        (sent,) = adapters["codex"]._link.handoffs
+        # The session gets the gate's handoff shape and the revisions to recheck, nothing from the worker.
+        self.assertEqual(set(sent), {"status", "upstream", "case", "request", "authorization"})
+        self.assertEqual((sent["status"], sent["upstream"], sent["request"]),
+                         ("handoff", "upstream/project", handoff["request"]))
+        self.assertEqual(set(sent["authorization"]), set(publisher.GRANT_FIELDS))
+        self.assertEqual([call[2] for call in connector.creates()],
                          [{key: handoff["request"][key] for key in
                            ("title", "head", "base", "body", "maintainer_can_modify")}])
-        self.assertTrue(all(call[2] == f"Bearer {TOKEN}" for call in server.calls))
-        self.assertNotIn(TOKEN, json.dumps(result) + (self.state / "publications.json").read_text())
-        self.assertNotIn(TOKEN, repr(publisher.CodexPublisher(TOKEN)))
         (attempt,) = self.publisher_state()["attempts"]
-        self.assertEqual((attempt["number"], attempt["published_by"], attempt["harness"]), (3, "worker", "codex"))
+        self.assertEqual((attempt["number"], attempt["published_by"], attempt["route"]),
+                         (3, "worker", "codex-session"))
         with self.assertRaisesRegex(Blocked, "already used"):
-            publisher.create(self.state, handoff["case"], codex(server))
+            publisher.create(self.state, handoff["case"], adapters)
         pr = publish(self.plan, self.repo, self.state, self.github)
         self.assertEqual((pr["status"], pr["number"], pr["agent"], pr["published_by"]), ("open", 3, "codex", "worker"))
         with self.assertRaisesRegex(Blocked, "No pending handoff"):
-            publisher.create(self.state, handoff["case"], codex(server))
-        self.assertEqual((self.github.pushes, self.github.creates, len(self.posts(server))), (1, 1, 1))
+            publisher.create(self.state, handoff["case"], adapters)
+        self.assertEqual((self.github.pushes, self.github.creates, len(connector.creates())), (1, 1, 1))
 
-    def test_publisher_rechecks_the_verified_head_and_base(self):
+    def test_codex_session_refuses_stale_revisions(self):
         self.record_verification()
-        case = publish(self.plan, self.repo, self.state, self.github)["case"]
-        server = FakeRestServer(self.github)
+        start = datetime.now(timezone.utc)
+        case = publish(self.plan, self.repo, self.state, self.github, start)["case"]
+        record = self.publisher_state()
+        handoff = publisher.session_handoff(case, record["request"], record["authorization"])
+        connector = FakeConnector(self.github)
         verified = self.github.remote_head
         for head in ("e" * 40, None):
             self.github.remote_head = head
-            with self.subTest(head=head), self.assertRaisesRegex(Blocked, "no longer holds the verified head"):
-                publisher.create(self.state, case, codex(server))
+            with self.subTest(head=head):
+                result = codex_session.publish(handoff, connector, start)
+                self.assertEqual(result["status"], "refused")
+                self.assertIn("no longer holds the authorized head", result["reason"])
         self.github.remote_head = verified
         self.github.base_head = "f" * 40
-        with self.assertRaisesRegex(Blocked, "base moved since verification"):
-            publisher.create(self.state, case, codex(server))
-        self.assertEqual((self.publisher_state()["attempts"], self.posts(server)), ([], []))
-        self.github.base_head = None
-        self.assertEqual(publisher.create(self.state, case, codex(server))["status"], "created")
+        self.assertIn("base moved", codex_session.publish(handoff, connector, start)["reason"])
+        self.assertIn("expired", codex_session.publish(handoff, connector, start + timedelta(minutes=16))["reason"])
+        for change in (lambda h: h["authorization"].pop("head_sha"),
+                       lambda h: h["request"].update(head="other:factorymaxxed/issue-1"),
+                       lambda h: h.update(agent="codex"),
+                       lambda h: h["request"].update(maintainer_can_modify=True)):
+            changed = json.loads(json.dumps(handoff))
+            change(changed)
+            self.assertEqual(codex_session.publish(changed, connector, start)["reason"], "The handoff is malformed")
+        self.assertIn("different identity",
+                      codex_session.publish(handoff, FakeConnector(self.github, "someone-else"), start)["reason"])
+        self.assertEqual(connector.creates(), [])
+        # Through the host, a refusal leaves the request pending and nothing is written.
+        result = publisher.create(self.state, case, codex(connector), start)
+        self.assertEqual((result["status"], self.publisher_state()["status"]), ("refused", "pending"))
+        self.assertEqual((self.github.creates, connector.creates()), (0, []))
 
-    def test_unavailable_or_pending_publishers_submit_nothing(self):
+    def test_unavailable_publishers_or_connectors_leave_the_request_pending(self):
         self.record_verification()
         for worker in ("claude-code", "hermes", "openclaw"):
             with self.subTest(worker=worker), self.assertRaisesRegex(Blocked, f"No publisher is configured for {worker}"):
@@ -583,85 +620,147 @@ class WorkflowTest(unittest.TestCase):
         save_json(self.state / "workers.json", {"codex": {"github_login": "worker"}})
         self.assertEqual(self.github.pushes, 0)
         case = publish(self.plan, self.repo, self.state, self.github)["case"]
+        connector = FakeConnector(self.github)
         with self.assertRaisesRegex(Blocked, "codex publisher is unavailable; nothing was submitted"):
             publisher.create(self.state, case, {})
+        with self.assertRaisesRegex(Blocked, "not connected; nothing was submitted"):
+            publisher.create(self.state, case, codex(connector, connected=False))
+        self.assertEqual(self.publisher_state().get("attempts", []), [])
+        self.assertEqual(publisher.configured_adapters({}), {})
+        self.assertEqual(set(publisher.configured_adapters({"codex": object(), "hermes": object()})), {"codex"})
+        # The session is connected but its GitHub connector is not.
+        connector.down = True
+        result = publisher.create(self.state, case, codex(connector))
+        self.assertEqual(result["status"], "pending")
+        self.assertIn("connector is unavailable", result["reason"])
+        record = self.publisher_state()
+        self.assertEqual((record["status"], len(record["attempts"]), record["attempts"][0]["result"]),
+                         ("pending", 1, "pending"))
+        self.assertEqual((self.github.creates, connector.creates()), (0, []))
 
-        def down(request, timeout):
-            raise URLError("connection refused")
-
-        with self.assertRaisesRegex(Blocked, "could not be reached"):
-            publisher.create(self.state, case, codex(down))
-        with self.assertRaisesRegex(Blocked, "different identity"):
-            publisher.create(self.state, case, codex(FakeRestServer(self.github, "someone-else")))
-        self.assertEqual((self.publisher_state()["attempts"], self.github.creates), ([], 0))
-        with mock.patch.dict(os.environ, {publisher.CodexPublisher.token_variable: TOKEN}):
-            self.assertEqual(set(publisher.configured_adapters(self.state)), {"codex"})
-        with mock.patch.dict(os.environ, {publisher.CodexPublisher.token_variable: ""}):
-            self.assertEqual(publisher.configured_adapters(self.state), {})
-
-    def test_uncertain_write_is_reconciled_against_github_before_any_retry(self):
+    def test_uncertain_outcome_stays_pending_and_is_reconciled_before_any_retry(self):
         self.record_verification()
         start = datetime.now(timezone.utc)
         case = publish(self.plan, self.repo, self.state, self.github, start)["case"]
-        server = FakeRestServer(self.github)
-        server.fail_post = URLError("timed out")  # GitHub created the PR, but the reply was lost.
-        with self.assertRaisesRegex(Blocked, "outcome is unknown"):
-            publisher.create(self.state, case, codex(server), start)
-        self.assertEqual(len(self.publisher_state()["attempts"]), 1)
+        connector = FakeConnector(self.github)
+        # GitHub created the PR, the reply was lost and the session's own lookup does not show it yet.
+        connector.fail_create, connector.hide_after_failing = TimeoutError("timed out"), True
+        result = publisher.create(self.state, case, codex(connector), start)
+        self.assertEqual((result["status"], self.publisher_state()["status"]), ("pending", "pending"))
         with self.assertRaisesRegex(Blocked, "already used"):
-            publisher.create(self.state, case, codex(server), start)
-        with self.assertRaisesRegex(Blocked, "handed off and is unresolved"):
-            publish(self.plan, self.repo, self.state, self.github, start + timedelta(minutes=1))
+            publisher.create(self.state, case, codex(connector), start)
         pr = publish(self.plan, self.repo, self.state, self.github, start + timedelta(minutes=2))
         self.assertEqual((pr["status"], pr["published_by"]), ("open", "worker"))
-        self.assertEqual((self.github.creates, len(self.posts(server))), (1, 1))
+        self.assertEqual((self.github.creates, len(connector.creates())), (1, 1))
+
+    def test_codex_session_reconciles_a_lost_reply_without_a_second_create(self):
+        self.record_verification()
+        case = publish(self.plan, self.repo, self.state, self.github)["case"]
+        connector = FakeConnector(self.github)
+        connector.fail_create = TimeoutError("timed out")  # Created; the session's lookup finds it.
+        result = publisher.create(self.state, case, codex(connector))
+        self.assertEqual((result["status"], result["number"], result["published_by"]), ("created", 3, "worker"))
+        self.assertEqual((self.github.creates, len(connector.creates())), (1, 1))
+        # The host lost the session's reply: the request stays pending until publish reconciles it.
+        self.setUp()
+        self.record_verification()
+        case = publish(self.plan, self.repo, self.state, self.github)["case"]
+        connector = FakeConnector(self.github)
+        result = publisher.create(self.state, case, codex(connector, lost_reply=True))
+        self.assertEqual((result["status"], self.publisher_state()["status"]), ("pending", "pending"))
+        self.assertEqual(publish(self.plan, self.repo, self.state, self.github)["status"], "open")
+        self.assertEqual((self.github.creates, len(connector.creates())), (1, 1))
+
+    def test_reconciliation_never_creates_a_second_pr(self):
+        self.record_verification()
+        case = publish(self.plan, self.repo, self.state, self.github)["case"]
+        record = self.publisher_state()
+        handoff = publisher.session_handoff(case, record["request"], record["authorization"])
+        connector = FakeConnector(self.github)
+        self.assertEqual(codex_session.publish(handoff, connector)["status"], "created")
+        for _ in range(3):
+            self.assertEqual(codex_session.publish(handoff, connector),
+                             {"status": "exists", "number": 3, "published_by": "worker"})
+        # A run that may already have called create never calls it again, even if GitHub lags.
+        self.github.hide_next_pull = True
+        self.assertEqual(codex_session.publish(handoff, connector, resumed=True)["status"], "pending")
+        self.assertEqual((self.github.creates, len(connector.creates())), (1, 1))
+
+    def test_file_drop_link_hands_off_once_and_survives_a_crash(self):
+        self.record_verification()
+        case = publish(self.plan, self.repo, self.state, self.github)["case"]
+        drop = self.state.parent / "drop"
+        drop.mkdir(mode=0o700)
+        connector = FakeConnector(self.github)
+        clock = [1000.0]
+
+        def answer(_seconds):
+            codex_session.serve(drop, connector)
+            clock[0] += 2
+
+        link = publisher.DirectoryLink(drop, wait=10, clock=lambda: clock[0], sleep=answer)
+        self.assertFalse(link.connected())
+        (drop / "connected").touch()
+        os.utime(drop / "connected", (clock[0], clock[0]))
+        self.assertTrue(link.connected())
+        result = publisher.create(self.state, case, publisher.configured_adapters({"codex": link}))
+        self.assertEqual((result["status"], result["number"]), ("created", 3))
+        (path,) = (drop / "handoffs").glob("*.json")
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        self.assertNotIn("signature", path.read_text())
+        # A session that crashed after starting the write only reconciles when it comes back.
+        (drop / "results" / f"{path.stem}.json").unlink()
+        self.github.hide_next_pull = True
+        ((_, again),) = codex_session.serve(drop, connector)
+        self.assertEqual(again["status"], "pending")
+        self.assertEqual(codex_session.serve(drop, connector), [])
+        self.assertEqual((self.github.creates, len(connector.creates())), (1, 1))
+        clock[0] += 500
+        self.assertFalse(link.connected())
 
     def test_lost_write_is_retried_only_after_github_shows_no_pr(self):
         self.record_verification()
         start = datetime.now(timezone.utc)
         case = publish(self.plan, self.repo, self.state, self.github, start)["case"]
-        server = FakeRestServer(self.github)
-        server.fail_post, server.create_before_failing = URLError("reset"), False  # Never reached GitHub.
-        with self.assertRaisesRegex(Blocked, "outcome is unknown"):
-            publisher.create(self.state, case, codex(server), start)
+        connector = FakeConnector(self.github)
+        connector.fail_create, connector.create_before_failing = ConnectionError("reset"), False
+        self.assertEqual(publisher.create(self.state, case, codex(connector), start)["status"], "pending")
         with self.assertRaisesRegex(Blocked, "handed off and is unresolved"):
             publish(self.plan, self.repo, self.state, self.github, start + timedelta(minutes=5))
         retry = start + timedelta(minutes=11)
         self.assertEqual(publish(self.plan, self.repo, self.state, self.github, retry)["status"], "handoff")
-        server.fail_post = None
-        result = publisher.create(self.state, case, codex(server), retry)
-        self.assertEqual(result["status"], "created")
+        connector.fail_create = None
+        self.assertEqual(publisher.create(self.state, case, codex(connector), retry)["status"], "created")
         self.assertEqual([attempt.get("number") for attempt in self.publisher_state()["attempts"]], [None, 3])
-        self.assertEqual((self.github.creates, len(self.posts(server))), (1, 2))
+        self.assertEqual((self.github.creates, len(connector.creates())), (1, 2))
         self.assertEqual(publish(self.plan, self.repo, self.state, self.github, retry)["status"], "open")
 
     def test_retries_stop_after_the_attempt_limit(self):
         self.record_verification()
         moment = datetime.now(timezone.utc)
         case = publish(self.plan, self.repo, self.state, self.github, moment)["case"]
-        server = FakeRestServer(self.github)
-        server.fail_post, server.create_before_failing = URLError("reset"), False
+        connector = FakeConnector(self.github)
+        connector.fail_create, connector.create_before_failing = ConnectionError("reset"), False
         for attempt in range(3):
             if attempt:
                 moment += timedelta(minutes=11)
                 publish(self.plan, self.repo, self.state, self.github, moment)
-            with self.assertRaisesRegex(Blocked, "outcome is unknown"):
-                publisher.create(self.state, case, codex(server), moment)
+            self.assertEqual(publisher.create(self.state, case, codex(connector), moment)["status"], "pending")
         with self.assertRaisesRegex(Blocked, "handed off and is unresolved"):
             publish(self.plan, self.repo, self.state, self.github, moment + timedelta(days=1))
         self.assertEqual((len(self.publisher_state()["attempts"]), self.github.creates), (3, 0))
 
     def test_publisher_authorization_is_short_lived_and_exact(self):
-        server = FakeRestServer(self.github)
+        connector = FakeConnector(self.github)
         with self.assertRaisesRegex(Blocked, "No pending handoff"):
-            publisher.create(self.state, "upstream/project#1", codex(server))
+            publisher.create(self.state, "upstream/project#1", codex(connector))
         self.record_verification()
         start = datetime.now(timezone.utc)
         case = publish(self.plan, self.repo, self.state, self.github, start)["case"]
         with self.assertRaisesRegex(Blocked, "PR creation is authorized and waiting"):
             publish(self.plan, self.repo, self.state, self.github, start + timedelta(minutes=5))
         with self.assertRaisesRegex(Blocked, "expired"):
-            publisher.create(self.state, case, codex(server), start + timedelta(minutes=16))
+            publisher.create(self.state, case, codex(connector), start + timedelta(minutes=16))
         original = read_json(self.state / "publications.json", {})
         for message, change in (
             ("not valid", lambda record: record["authorization"].update(head_sha="0" * 40)),
@@ -682,20 +781,16 @@ class WorkflowTest(unittest.TestCase):
                 change(changed[case])
                 save_json(self.state / "publications.json", changed)
                 with self.assertRaisesRegex(Blocked, message):
-                    publisher.create(self.state, case, codex(server), start)
+                    publisher.create(self.state, case, codex(connector), start)
         save_json(self.state / "publications.json", original)
         for name, contents, message in (("allowlist.json", {}, "allowlist"),
                                         ("workers.json", {}, "No publisher is configured")):
             saved = read_json(self.state / name, {})
             save_json(self.state / name, contents)
             with self.subTest(name), self.assertRaisesRegex(Blocked, message):
-                publisher.create(self.state, case, codex(server), start)
+                publisher.create(self.state, case, codex(connector), start)
             save_json(self.state / name, saved)
-        self.github.connector_create({**original[case]["request"]})
-        self.github.creates = 0
-        with self.assertRaisesRegex(Blocked, "already exists"):
-            publisher.create(self.state, case, codex(server), start)
-        self.assertEqual((self.publisher_state()["attempts"], self.posts(server)), ([], []))
+        self.assertEqual((self.publisher_state().get("attempts", []), connector.calls), ([], []))
 
     def test_two_identities_share_the_fleet_limits(self):
         save_json(self.state / "workers.json", {"codex": {"github_login": "worker"},
@@ -729,35 +824,13 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual((handoff["harness"], handoff["request"]["head"]),
                          ("claude-code", "helper:factorymaxxed/issue-1"))
         with self.assertRaisesRegex(Blocked, "claude-code publisher is unavailable"):
-            publisher.create(self.state, handoff["case"], codex(FakeRestServer(self.github)), NOW)
+            publisher.create(self.state, handoff["case"], codex(FakeConnector(self.github)), NOW)
 
-    def test_publisher_token_stays_private(self):
-        variable = publisher.CodexPublisher.token_variable
-        with mock.patch.dict(os.environ, {variable: f" {TOKEN}\n"}):
-            self.assertEqual(publisher.read_token(variable), TOKEN)
-        with mock.patch.dict(os.environ, {variable: ""}), self.assertRaisesRegex(Blocked, variable):
-            publisher.read_token(variable)
-        path = self.state / "token"
-        path.write_text(TOKEN + "\n")
-        path.chmod(0o644)
-        with self.assertRaisesRegex(Blocked, "mode 0600"):
-            publisher.read_token(variable, path)
-        path.chmod(stat.S_IRUSR | stat.S_IWUSR)
-        self.assertEqual(publisher.read_token(variable, path), TOKEN)
-        link = self.state / "link"
-        link.symlink_to(path)
-        with self.assertRaisesRegex(Blocked, "regular file"):
-            publisher.read_token(variable, link)
-
-        def reject(request, timeout):
-            raise HTTPError(request.full_url, 401, f"Bad credentials {TOKEN}", {},
-                            io.BytesIO(f"token {TOKEN}".encode()))
-
-        with self.assertRaises(Blocked) as raised:
-            publisher.CodexPublisher(TOKEN, opener=reject).login()
-        self.assertEqual(str(raised.exception), "GitHub returned HTTP 401")
-        self.assertIsNone(raised.exception.__cause__)
-        self.assertTrue(raised.exception.__suppress_context__)
+    def test_the_host_publisher_holds_no_github_credential(self):
+        for module in (publisher, codex_session):
+            source = Path(module.__file__).read_text().lower()
+            for word in ("token", "urlopen", "environ", "bearer"):
+                self.assertNotIn(word, source, module.__name__)
 
     def test_probe_runner_selects_the_probe_command(self):
         commands = []
