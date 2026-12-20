@@ -67,6 +67,24 @@ Each hit becomes one ticket keyed by repository and issue number, so repeats fro
 
 The poller keeps its state in `poller.sqlite3` beside the queue, outside the repo, and refuses paths inside the checkout. It reads the token from `GH_TOKEN`, `GITHUB_TOKEN` or `gh auth token`. The notifications API needs a classic token with the `notifications` or `repo` scope; fine-grained tokens cannot read it.
 
+## Receive webhooks through edge-relay
+
+`relay_client.py` collects GitHub webhooks from [edge-relay](https://github.com/harnessify/edge-relay), a Cloudflare Worker that checks each webhook's signature and holds a reduced event until this machine pulls it. The connection is outbound only, and events wait on the relay while the Mac sleeps.
+
+```sh
+python3 relay_client.py run      # drain the relay once and enqueue new tickets
+python3 relay_client.py watch    # keep draining every poll_seconds
+python3 relay_client.py status   # last check and error
+```
+
+Each `issues` event is a hint that something happened at a repository and issue number. The client reads the issue again from GitHub's API and records it through the poller's tickets, so repeats from the relay, the notifications feed and the search sweep share one ticket keyed by repository and issue number. New tickets are pinned and queued exactly as the poller does it. Events carry no issue text, any extra field is ignored, and an event is acknowledged only after it is handled, so a crash or a GitHub rate limit leaves it on the relay for the next run. Other event types and repositories outside `repos` are acknowledged and dropped.
+
+Settings live in a private `relay.json` beside the queue database. The client key is read from `EDGE_RELAY_KEY` or the macOS keychain item `edge-relay` (`security add-generic-password -s edge-relay -a "$USER" -w`), and is sent only to the configured https host, with redirects refused:
+
+```json
+{"url": "https://edge-relay.example.workers.dev", "repos": ["owner/name"], "poll_seconds": 60}
+```
+
 ## Evaluate a workflow
 
 The release gate checks documented evidence about scope, duplication, before-and-after results, the tested revision, isolation, and disclosure. It trusts the caller's evidence. Keep the gate separate from authorization to publish.

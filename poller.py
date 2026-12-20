@@ -347,14 +347,9 @@ class Poller:
                 hits.append((repo, int(match.group(1)), _stamp(thread.get("updated_at"))))
         new = repeats = 0
         for repo, number, updated in hits:
-            if self._seen(repo, number, updated, now):
-                repeats += 1
-                continue
-            issue = self.github.get(f"repos/{repo}/issues/{number}", now=now).data or {}
-            # Keep closed issues as skipped tickets too, so later notifications stay repeats.
-            usable = issue.get("pull_request") is None and issue.get("state") == "open"
-            new += self._store(repo, number, "notifications", issue, now,
-                               skip=None if usable else "Closed, or a pull request")
+            outcome = self.sight(repo, number, "notifications", updated, now)
+            repeats += outcome == "repeat"
+            new += outcome == "new"
         self._save_feed("notifications", now, next_at=now + interval, interval=interval, last_status=first.status,
                         last_modified=first.headers.get("last-modified"), etag=first.headers.get("etag"))
         return {"status": "changed", "new": new, "repeats": repeats}
@@ -404,6 +399,20 @@ class Poller:
         return max(MIN_POLL_SECONDS, int(value) if value.isdigit() else feed["interval"] or MIN_POLL_SECONDS)
 
     # Tickets ---------------------------------------------------------------------------------
+
+    def sight(self, repo, number, source, updated, now):
+        """Record one sighting of repo#number, fetching and storing the issue the first time.
+
+        Returns "repeat" for a known ticket, "new" for a pending one and "skipped" for a closed
+        issue or pull request. The issue is always read from the API, never taken from the caller.
+        """
+        if self._seen(repo, number, updated, now):
+            return "repeat"
+        issue = self.github.get(f"repos/{repo}/issues/{number}", now=now).data or {}
+        # Keep closed issues as skipped tickets too, so later sightings stay repeats.
+        usable = issue.get("pull_request") is None and issue.get("state") == "open"
+        stored = self._store(repo, number, source, issue, now, skip=None if usable else "Closed, or a pull request")
+        return "new" if stored else "skipped"
 
     def _seen(self, repo, number, updated, now):
         with _Transaction(self.conn):
